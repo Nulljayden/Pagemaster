@@ -19,6 +19,7 @@ const PERMISSIONS = {
   'files.write': 'Upload, edit, rename and delete files',
   'terminal': 'Use the built-in shell (full container access)',
   'tunnels.manage': 'Connect your own Cloudflare account and publish sites through your tunnels',
+  'catalog.manage': 'Add, rename and remove app catalogs and their apps',
   'cluster.manage': 'Add and remove cluster nodes, move sites between nodes',
   'users.manage': 'Manage users and permissions',
   'settings.manage': 'Change SSO and system settings',

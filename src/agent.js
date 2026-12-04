@@ -667,7 +667,7 @@ async function shutdown() {
 module.exports = {
   reconcile, startAll, shutdown, deploy, readLog, has, serve, serveUpgrade, notFound,
   statusOf, statuses, checkStorage, getStorageCheck: () => storageCheck, STORAGE_FIX,
-  canBind, parseEnv,
+  canBind, parseEnv, gitEnv,
   onChange: null, // set by the cluster module to report status changes quickly
   isPreview: null, // set by the hosting module
 };

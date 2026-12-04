@@ -23,6 +23,7 @@ const hosting = require('./hosting');
 const files = require('./files');
 const terminal = require('./terminal');
 const cloudflare = require('./cloudflare');
+const catalog = require('./catalog');
 
 // Build id of this image (set by CI). Used to version the UI's script/style URLs so
 // browsers and Cloudflare never serve an old app.js after an update.
@@ -145,7 +146,7 @@ function notOnWorker(req, res, next) {
   if (!cluster.isWorker()) return next();
   res.status(409).json({ error: `This node is a cluster worker. Manage sites on the primary: ${db().cluster.primaryUrl}` });
 }
-app.use(['/api/sites', '/api/credentials', '/api/ssh', '/api/tunnels', '/api/cloudflare'], notOnWorker);
+app.use(['/api/sites', '/api/credentials', '/api/ssh', '/api/tunnels', '/api/cloudflare', '/api/catalog'], notOnWorker);
 function siteOut(req, s) {
   const o = sites.info(s);
   if (auth.can(req.user, 'sites.manage')) {
@@ -196,6 +197,25 @@ app.get('/api/sites/:id/log', P('sites.view'), wrap(async (req, res) => {
   const text = !node || node === cluster.selfId() ? agent.readLog(s.id) : await cluster.remoteLog(node, s.id, auth.publicUser(req.user));
   res.type('text/plain').send(text);
 }));
+
+// ------------------------------------------------------------------ app catalog
+const K = P('catalog.manage');
+app.get('/api/catalog', P('sites.view'), (_req, res) => res.json(catalog.list()));
+app.post('/api/catalog/sources', K, json, (req, res) => res.json(catalog.create(req.body)));
+app.put('/api/catalog/sources/:id', K, json, (req, res) => res.json(catalog.update(req.params.id, req.body || {})));
+app.delete('/api/catalog/sources/:id', K, (req, res) => res.json(catalog.remove(req.params.id)));
+app.post('/api/catalog/sources/:id/refresh', K, wrap(async (req, res) => res.json(await catalog.refresh(req.params.id))));
+app.get('/api/catalog/sources/:id/export', P('sites.view'), (req, res) => {
+  const out = catalog.exportSource(req.params.id);
+  const fname = (out.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'catalog') + '.hive-catalog.json';
+  res.set('Content-Disposition', `attachment; filename="${fname}"`);
+  res.type('application/json').send(JSON.stringify(out, null, 2));
+});
+app.post('/api/catalog/sources/:id/import', K, express.json({ limit: '6mb' }), (req, res) =>
+  res.json(catalog.importApps(req.params.id, String((req.body || {}).text || ''))));
+app.post('/api/catalog/sources/:id/apps', K, json, (req, res) => res.json(catalog.addApp(req.params.id, req.body)));
+app.put('/api/catalog/sources/:id/apps/:appId', K, json, (req, res) => res.json(catalog.updateApp(req.params.id, req.params.appId, req.body || {})));
+app.delete('/api/catalog/sources/:id/apps/:appId', K, (req, res) => res.json(catalog.removeApp(req.params.id, req.params.appId)));
 
 // ------------------------------------------------------------------ git credentials
 const HOST_DEFAULT_USER = {
@@ -502,6 +522,7 @@ agent.startAll()
   .catch((e) => console.error('[sites] startup error', e))
   .then(() => cluster.start());
 cloudflare.startAll();
+catalog.start(() => cluster.isWorker());
 
 let stopping = false;
 async function stop(sig) {

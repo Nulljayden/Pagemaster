@@ -28,6 +28,7 @@ COPY --from=build /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
 COPY public ./public
+COPY catalog ./catalog
 COPY docker/entrypoint.sh /usr/local/bin/hive-entrypoint
 
 # Any UID can run the app (OpenShift / `user:` / rootless): the app is readable by

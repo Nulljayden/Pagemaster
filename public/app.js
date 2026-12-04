@@ -114,6 +114,7 @@
   // ------------------------------------------------------------------ shell
   const PAGES = [
     { id: 'sites', label: 'Sites', icon: '🌐', perm: 'sites.view' },
+    { id: 'catalog', label: 'App Catalog', icon: '🧺', perm: 'sites.view' },
     { id: 'files', label: 'Files', icon: '📁', perm: 'files.read' },
     { id: 'terminal', label: 'Terminal', icon: '⌨️', perm: 'terminal' },
     { id: 'tunnels', label: 'Tunnels', icon: '☁️', perm: 'tunnels.manage' },
@@ -142,7 +143,7 @@
   }
 
   // Cluster helpers
-  const WORKER_HIDDEN = ['sites', 'tunnels', 'credentials'];
+  const WORKER_HIDDEN = ['sites', 'catalog', 'tunnels', 'credentials'];
   function isWorker() { return state.system.cluster.role === 'worker'; }
   function nodes() { return state.system.cluster.nodes || []; }
   function multiNode() { return nodes().length > 1; }
@@ -189,7 +190,7 @@
     $$('.nav a').forEach((a) => a.classList.toggle('active', a.dataset.page === page));
     const el = $('#page');
     el.innerHTML = '';
-    ({ sites: pageSites, files: pageFiles, terminal: pageTerminal, tunnels: pageTunnels, cluster: pageCluster, credentials: pageCredentials, users: pageUsers, settings: pageSettings, account: pageAccount })[page](el);
+    ({ sites: pageSites, catalog: pageCatalog, files: pageFiles, terminal: pageTerminal, tunnels: pageTunnels, cluster: pageCluster, credentials: pageCredentials, users: pageUsers, settings: pageSettings, account: pageAccount })[page](el);
   }
 
   function passwordPrompt() {
@@ -435,15 +436,18 @@
     });
   }
 
-  async function siteForm(s) {
-    const editing = !!s;
+  // fromCatalog: the catalog app this new site is prefilled from
+  async function siteForm(s, fromCatalog) {
+    const editing = !!s && !fromCatalog;
     s = s || { mode: 'static', credentialId: 'auto', autoPullMinutes: 0, domains: [] };
     let creds = [];
     try { creds = await api('GET', '/api/credentials/options'); } catch (_) {}
     const sys = state.system;
     const range = sys.sitePortRange ? `${sys.sitePortRange[0]}-${sys.sitePortRange[1]}` : 'any';
     const used = sys.usedPorts.filter((p) => !editing || p.port !== s.port).map((p) => p.port);
-    modal(`<h2>${editing ? 'Edit site' : 'Add site'}</h2>
+    modal(`<h2>${editing ? 'Edit site' : fromCatalog ? `Deploy ${esc(fromCatalog.name)}` : 'Add site'}</h2>
+      ${fromCatalog ? `<p class="muted" style="margin-top:0">Settings come from the catalog <b>${esc(fromCatalog.catalogName)}</b>. Change anything you like before deploying.</p>
+        ${fromCatalog.notes ? `<div class="alert info">${esc(fromCatalog.notes)}</div>` : ''}` : ''}
       <form id="site-form">
         <div class="grid2">
           <label class="field"><span>Name</span><input type="text" name="name" value="${esc(s.name)}" required></label>
@@ -514,7 +518,8 @@
             state.system = await api('GET', '/api/system');
             toast(editing ? 'Saved — redeploying' : 'Site added — deploying', 'ok');
             close();
-            if (state.page === 'sites') renderSiteList(await api('GET', '/api/sites'));
+            if (fromCatalog) go('sites');
+            else if (state.page === 'sites') renderSiteList(await api('GET', '/api/sites'));
           } catch (ex) {
             $('#site-err', m).innerHTML = `<div class="alert error" style="white-space:pre-wrap">${esc(ex.message)}</div>`;
           } finally { btn.disabled = false; }
@@ -538,6 +543,300 @@
         ${nodes().map((n) => `<label class="check"><input type="checkbox" name="pn_${esc(n.id)}" data-group="placementNodes" value="${esc(n.id)}" ${(pl.nodes || []).includes(n.id) ? 'checked' : ''}> <span>⬡ ${esc(n.name)}${n.self ? ' <span class="muted small">(this node)</span>' : ''}${n.online ? '' : ' <span class="badge error">offline</span>'}</span></label>`).join('')}
         <small>Pinned sites never move. Use this for apps that keep data on disk (uploads, SQLite…).</small></div>
     </div>`;
+  }
+
+  // ------------------------------------------------------------------ app catalog
+  state.catalog = { q: '', cat: '', src: '' };
+  const repoKey = (u) => String(u || '').trim().toLowerCase().replace(/\.git$/, '').replace(/\/+$/, '')
+    .replace(/^git@([^:]+):/, 'https://$1/').replace(/^(ssh|git|http):\/\//, 'https://').replace(/^https:\/\/[^@/]*@/, 'https://');
+  function appIcon(a, cls = 'cat-icon') {
+    if (/^https:\/\//.test(a.icon || '')) return `<div class="${cls}"><img src="${esc(a.icon)}" alt="" loading="lazy" referrerpolicy="no-referrer"></div>`;
+    return `<div class="${cls}">${esc(a.icon || (a.name || '?').slice(0, 1).toUpperCase())}</div>`;
+  }
+
+  async function pageCatalog(el) {
+    const manage = can('catalog.manage');
+    el.innerHTML = `
+      <div class="page-head">
+        <div><h1>App Catalog</h1><p>Pick an app and deploy it in one click. Add your own catalogs and repos, each with a name you choose.</p></div>
+        ${manage ? `<div class="row"><button class="btn" id="cat-sources">Manage catalogs</button><button class="btn primary" id="cat-add">+ Add app</button></div>` : ''}
+      </div>
+      <div class="card cat-filters">
+        <div class="row">
+          <input type="text" id="cat-q" class="grow" placeholder="Search apps, e.g. dashboard, game, wiki…" value="${esc(state.catalog.q)}" style="min-width:200px;flex:1">
+          <select id="cat-src" style="width:auto;max-width:260px"></select>
+        </div>
+        <div class="cat-chips" id="cat-chips"></div>
+      </div>
+      <div id="cat-grid" class="cat-grid"><div class="muted">Loading…</div></div>`;
+    let data = { sources: [], apps: [] };
+    let installed = new Set();
+    const load = async () => {
+      try {
+        const [c, sites] = await Promise.all([api('GET', '/api/catalog'), api('GET', '/api/sites').catch(() => [])]);
+        data = c;
+        installed = new Set(sites.map((s) => repoKey(s.repoUrl) + '#' + (s.subdir || '')));
+        state.catalog.sites = sites;
+        draw();
+      } catch (ex) { $('#cat-grid').innerHTML = `<div class="alert error">${esc(ex.message)}</div>`; }
+    };
+    const filtered = (ignoreCat) => {
+      const q = state.catalog.q.trim().toLowerCase();
+      return data.apps.filter((a) => (!state.catalog.src || a.catalogId === state.catalog.src) &&
+        (ignoreCat || !state.catalog.cat || a.category === state.catalog.cat) &&
+        (!q || [a.name, a.description, a.category, a.repoUrl, a.catalogName, ...(a.tags || [])].join(' ').toLowerCase().includes(q)));
+    };
+    function draw() {
+      const enabled = data.sources.filter((s) => s.enabled);
+      if (state.catalog.src && !enabled.some((s) => s.id === state.catalog.src)) state.catalog.src = '';
+      $('#cat-src').innerHTML = `<option value="">All catalogs (${data.apps.length})</option>` +
+        enabled.map((s) => `<option value="${esc(s.id)}" ${s.id === state.catalog.src ? 'selected' : ''}>${esc(s.name)} (${s.appCount})</option>`).join('');
+      const pool = filtered(true);
+      const cats = {};
+      for (const a of pool) cats[a.category] = (cats[a.category] || 0) + 1;
+      if (state.catalog.cat && !cats[state.catalog.cat]) state.catalog.cat = '';
+      $('#cat-chips').innerHTML = [['', 'All', pool.length], ...Object.keys(cats).sort().map((k) => [k, k, cats[k]])]
+        .map(([v, l, n]) => `<button class="chip ${v === state.catalog.cat ? 'on' : ''}" data-cat="${esc(v)}">${esc(l)} <span>${n}</span></button>`).join('');
+      $$('#cat-chips .chip').forEach((b) => b.onclick = () => { state.catalog.cat = b.dataset.cat; draw(); });
+      const list = filtered(false);
+      const errs = data.sources.filter((s) => s.enabled && s.lastError);
+      $('#cat-grid').innerHTML = (errs.length ? `<div class="alert warn cat-wide">${errs.map((s) => `Catalog <b>${esc(s.name)}</b> could not be refreshed: ${esc(s.lastError)}`).join('<br>')}</div>` : '') +
+        (list.length ? list.map((a, i) => {
+          const own = manage && data.sources.find((s) => s.id === a.catalogId && s.type === 'local');
+          const inst = installed.has(repoKey(a.repoUrl) + '#' + (a.subdir || ''));
+          return `<div class="card cat-card">
+            <div class="cat-top">${appIcon(a)}<div class="grow" style="min-width:0">
+              <h3>${esc(a.name)}</h3>
+              <div class="small muted">${esc(a.category)} · ${esc(a.catalogName)}</div></div></div>
+            <p class="cat-desc">${esc(a.description || a.repoUrl)}</p>
+            <div class="row small">
+              <span class="badge">${a.mode === 'node' ? 'App' : a.buildCommand ? 'Static · build' : 'Static'}</span>
+              ${inst ? '<span class="badge live">Installed</span>' : ''}
+            </div>
+            <div class="row cat-actions">
+              ${can('sites.manage') ? `<button class="btn primary sm" data-deploy="${i}">Deploy</button>` : ''}
+              <button class="btn sm" data-info="${i}">Details</button>
+              ${a.homepage ? `<a class="btn sm" href="${esc(a.homepage)}" target="_blank" rel="noopener noreferrer">Source ↗</a>` : ''}
+              ${own ? `<span class="grow"></span><button class="btn sm" data-edit="${i}" title="Edit">✎</button><button class="btn sm danger" data-del="${i}" title="Remove from catalog">✕</button>` : ''}
+            </div></div>`;
+        }).join('') : `<div class="empty cat-wide">No apps match.${manage ? ' Use <b>+ Add app</b> to add your own repo.' : ''}</div>`);
+      $$('[data-deploy]').forEach((b) => b.onclick = () => deployFromCatalog(list[b.dataset.deploy]));
+      $$('[data-info]').forEach((b) => b.onclick = () => appDetails(list[b.dataset.info]));
+      $$('[data-edit]').forEach((b) => b.onclick = () => catalogAppForm(data, list[b.dataset.edit], load));
+      $$('[data-del]').forEach((b) => b.onclick = async () => {
+        const a = list[b.dataset.del];
+        if (!await confirmBox(`Remove "${a.name}" from the catalog "${a.catalogName}"? Sites already deployed from it are not touched.`, 'Remove')) return;
+        try { await api('DELETE', `/api/catalog/sources/${a.catalogId}/apps/${encodeURIComponent(a.id)}`); toast('Removed', 'ok'); load(); } catch (ex) { toast(ex.message, 'error'); }
+      });
+    }
+    $('#cat-q').oninput = (e) => { state.catalog.q = e.target.value; draw(); };
+    $('#cat-src').onchange = (e) => { state.catalog.src = e.target.value; draw(); };
+    if (manage) {
+      $('#cat-add').onclick = () => catalogAppForm(data, null, load);
+      $('#cat-sources').onclick = () => catalogSources(load);
+    }
+    await load();
+    // pick up background refreshes of remote catalogs
+    state.timer = setInterval(() => { if (data.sources.some((s) => s.refreshing)) load(); }, 4000);
+  }
+
+  function appDetails(a) {
+    const rows = [['Repository', a.repoUrl], ['Branch', a.branch || 'default'], ['Type', a.mode === 'node' ? 'App (server process)' : 'Static site'],
+      ['Publish directory', a.subdir || 'repo root'], ['Install', a.installCommand], ['Build', a.buildCommand], ['Start', a.startCommand],
+      ['Environment', a.env], ['Single-page app', a.spa ? 'yes' : ''], ['Catalog', a.catalogName]].filter(([, v]) => v);
+    modal(`<div class="cat-top" style="margin-bottom:12px">${appIcon(a)}<div><h2 style="margin:0">${esc(a.name)}</h2><div class="small muted">${esc(a.category)}</div></div></div>
+      ${a.description ? `<p>${esc(a.description)}</p>` : ''}
+      ${a.notes ? `<div class="alert info">${esc(a.notes)}</div>` : ''}
+      <table><tbody>${rows.map(([k, v]) => `<tr><th style="width:150px">${esc(k)}</th><td><code style="white-space:pre-wrap;word-break:break-all">${esc(v)}</code></td></tr>`).join('')}</tbody></table>
+      <div class="modal-foot">${a.homepage ? `<a class="btn" href="${esc(a.homepage)}" target="_blank" rel="noopener noreferrer">Source ↗</a>` : ''}<button class="btn" data-close>Close</button>
+      ${can('sites.manage') ? '<button class="btn primary" id="dep">Deploy</button>' : ''}</div>`, {
+      onMount: (m, close) => { if ($('#dep', m)) $('#dep', m).onclick = () => { close(); deployFromCatalog(a); }; },
+    });
+  }
+
+  function deployFromCatalog(a) {
+    const taken = new Set((state.catalog.sites || []).map((s) => s.slug));
+    const base = (a.id || 'app').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 34) || 'app';
+    let slug = base;
+    for (let n = 2; taken.has(slug); n++) slug = `${base}-${n}`;
+    siteForm({
+      name: a.name, slug, repoUrl: a.repoUrl, branch: a.branch, subdir: a.subdir, mode: a.mode,
+      installCommand: a.installCommand, buildCommand: a.buildCommand, startCommand: a.startCommand,
+      env: a.env, spa: a.spa, credentialId: 'auto', autoPullMinutes: 0, domains: [],
+    }, a);
+  }
+
+  // Add or edit an app in one of your own (local) catalogs
+  function catalogAppForm(data, a, reload) {
+    const editing = !!a;
+    const locals = data.sources.filter((s) => s.type === 'local');
+    a = a || { mode: 'static', category: '' };
+    const cats = [...new Set(data.apps.map((x) => x.category))].sort();
+    modal(`<h2>${editing ? 'Edit app' : 'Add an app to a catalog'}</h2>
+      <form id="cat-app-form">
+        ${editing ? `<input type="hidden" name="catalogId" value="${esc(a.catalogId)}">` : `
+        <label class="field"><span>Catalog</span><select name="catalogId" id="cat-target">
+          ${locals.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}
+          <option value="__new">+ New catalog…</option></select></label>
+        <label class="field" id="cat-newname"><span>New catalog name</span><input type="text" name="newCatalog" value="${locals.length ? '' : 'My apps'}" placeholder="e.g. My apps, Team projects">
+          <small>Your own catalogs hold any repos you add here. Give it any name.</small></label>`}
+        <div class="grid2">
+          <label class="field"><span>App name</span><input type="text" name="name" value="${esc(a.name)}" required placeholder="e.g. Company website"></label>
+          <label class="field"><span>Icon</span><input type="text" name="icon" value="${esc(a.icon)}" placeholder="an emoji, or https://…/icon.png"></label>
+        </div>
+        <label class="field"><span>Repository URL</span><input type="text" name="repoUrl" value="${esc(a.repoUrl)}" required placeholder="https://github.com/user/repo.git"></label>
+        <div class="grid2">
+          <label class="field"><span>Category</span><input type="text" name="category" value="${esc(a.category)}" list="cat-cats" placeholder="e.g. Tools"><datalist id="cat-cats">${cats.map((c) => `<option value="${esc(c)}">`).join('')}</datalist></label>
+          <label class="field"><span>Branch</span><input type="text" name="branch" value="${esc(a.branch)}" placeholder="default branch"></label>
+        </div>
+        <label class="field"><span>Description</span><input type="text" name="description" value="${esc(a.description)}" maxlength="400"></label>
+        <div class="grid2">
+          <label class="field"><span>Type</span><select name="mode" id="cat-mode">
+            <option value="static" ${a.mode !== 'node' ? 'selected' : ''}>Static site</option>
+            <option value="node" ${a.mode === 'node' ? 'selected' : ''}>App (runs a server process)</option></select></label>
+          <label class="field"><span>Publish / working directory</span><input type="text" name="subdir" value="${esc(a.subdir)}" placeholder="repo root, or dist, build…"></label>
+        </div>
+        <div class="grid2">
+          <label class="field"><span>Install command</span><input type="text" name="installCommand" value="${esc(a.installCommand)}" placeholder="optional"></label>
+          <label class="field"><span>Build command</span><input type="text" name="buildCommand" value="${esc(a.buildCommand)}" placeholder="optional"></label>
+        </div>
+        <label class="field" id="cat-start"><span>Start command</span><input type="text" name="startCommand" value="${esc(a.startCommand)}" placeholder="node server.js — must listen on $PORT"></label>
+        <details class="adv"><summary>More: environment, notes, homepage</summary>
+          <label class="field"><span>Environment variables</span><textarea name="env" rows="3" placeholder="KEY=value (one per line)">${esc(a.env)}</textarea></label>
+          <label class="field"><span>Homepage / source link</span><input type="text" name="homepage" value="${esc(a.homepage)}" placeholder="https://…"></label>
+          <label class="field"><span>Notes shown before deploying</span><input type="text" name="notes" value="${esc(a.notes)}"></label>
+          <label class="check"><input type="checkbox" name="spa" ${a.spa ? 'checked' : ''}> <span>Single-page app (serve index.html for unknown paths)</span></label>
+        </details>
+        <div id="cat-err"></div>
+        <div class="modal-foot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary">${editing ? 'Save' : 'Add to catalog'}</button></div>
+      </form>`, {
+      onMount: (m, close) => {
+        const t = () => { $('#cat-start', m).style.display = $('#cat-mode', m).value === 'node' ? '' : 'none'; };
+        $('#cat-mode', m).onchange = t; t();
+        const tgt = $('#cat-target', m);
+        if (tgt) { const s = () => { $('#cat-newname', m).style.display = tgt.value === '__new' ? '' : 'none'; }; if (!locals.length) tgt.value = '__new'; tgt.onchange = s; s(); }
+        $('#cat-app-form', m).onsubmit = async (e) => {
+          e.preventDefault();
+          const btn = $('button.primary', m);
+          btn.disabled = true;
+          try {
+            const body = formData(e.target);
+            let cid = body.catalogId;
+            delete body.catalogId;
+            if (cid === '__new') cid = (await api('POST', '/api/catalog/sources', { type: 'local', name: body.newCatalog })).id;
+            delete body.newCatalog;
+            if (editing) await api('PUT', `/api/catalog/sources/${cid}/apps/${encodeURIComponent(a.id)}`, body);
+            else await api('POST', `/api/catalog/sources/${cid}/apps`, body);
+            toast(editing ? 'Saved' : 'Added to the catalog', 'ok');
+            close();
+            reload();
+          } catch (ex) {
+            $('#cat-err', m).innerHTML = `<div class="alert error" style="white-space:pre-wrap">${esc(ex.message)}</div>`;
+          } finally { btn.disabled = false; }
+        };
+      },
+    });
+  }
+
+  // Manage catalog sources: add by URL / git repo, create your own, rename, refresh, export, delete
+  function catalogSources(reloadPage) {
+    const TYPE = { official: 'Built-in', remote: 'URL / git repo', local: 'Your own' };
+    const { el: m, close } = modal(`<h2>Catalogs</h2>
+      <p class="muted" style="margin-top:0">Each catalog is a named list of apps. Add one from a URL (a <code>.json</code> file or a git repo with <code>hive-catalog.json</code>), or create your own and add repos to it.</p>
+      <div id="src-list"><div class="muted">Loading…</div></div>
+      <div class="modal-foot"><button class="btn" id="src-local">+ New catalog</button><button class="btn" id="src-remote">+ Add catalog from URL</button><button class="btn primary" data-close>Done</button></div>`, { wide: true });
+    const load = async () => {
+      const data = await api('GET', '/api/catalog');
+      $('#src-list', m).innerHTML = `<table><thead><tr><th>Name</th><th>Type</th><th>Apps</th><th>Status</th><th>On</th><th></th></tr></thead><tbody>
+        ${data.sources.map((s) => `<tr>
+          <td><b>${esc(s.name)}</b>${s.url ? `<div class="small muted" style="word-break:break-all">${esc(s.url)}${s.branch ? ' @ ' + esc(s.branch) : ''}</div>` : ''}</td>
+          <td class="small">${TYPE[s.type]}</td>
+          <td>${s.appCount}${s.skipped ? ` <span class="small muted" title="Entries without a name or valid repo URL">(${s.skipped} skipped)</span>` : ''}</td>
+          <td class="small">${s.refreshing ? '<span class="badge deploying">refreshing…</span>' : s.lastError ? `<span class="err">${esc(s.lastError)}</span>` : s.type === 'remote' ? `Updated ${esc(fmtTime(s.lastFetch))}` : '—'}</td>
+          <td><input type="checkbox" data-on="${esc(s.id)}" ${s.enabled ? 'checked' : ''} title="Show this catalog"></td>
+          <td style="white-space:nowrap;text-align:right">
+            ${s.type === 'remote' ? `<button class="btn sm" data-refresh="${esc(s.id)}" title="Fetch again now">↻</button>` : ''}
+            ${s.type === 'local' ? `<button class="btn sm" data-import="${esc(s.id)}" title="Paste a catalog JSON">Import</button>` : ''}
+            <a class="btn sm" href="/api/catalog/sources/${encodeURIComponent(s.id)}/export" title="Download as hive-catalog.json">Export</a>
+            <button class="btn sm" data-editsrc="${esc(s.id)}">${s.type === 'official' ? 'Rename' : 'Edit'}</button>
+            ${s.type !== 'official' ? `<button class="btn sm danger" data-delsrc="${esc(s.id)}">Delete</button>` : ''}
+          </td></tr>`).join('')}</tbody></table>`;
+      const byId = (id) => data.sources.find((s) => s.id === id);
+      $$('[data-on]', m).forEach((c) => c.onchange = async () => {
+        try { await api('PUT', `/api/catalog/sources/${c.dataset.on}`, { enabled: c.checked }); reloadPage(); } catch (ex) { toast(ex.message, 'error'); }
+      });
+      $$('[data-refresh]', m).forEach((b) => b.onclick = async () => {
+        b.disabled = true;
+        try { const r = await api('POST', `/api/catalog/sources/${b.dataset.refresh}/refresh`); toast(r.lastError ? r.lastError : `Loaded ${r.appCount} apps`, r.lastError ? 'error' : 'ok'); } catch (ex) { toast(ex.message, 'error'); }
+        load(); reloadPage();
+      });
+      $$('[data-editsrc]', m).forEach((b) => b.onclick = () => sourceForm(byId(b.dataset.editsrc)));
+      $$('[data-import]', m).forEach((b) => b.onclick = () => importForm(byId(b.dataset.import)));
+      $$('[data-delsrc]', m).forEach((b) => b.onclick = async () => {
+        const s = byId(b.dataset.delsrc);
+        if (!await confirmBox(`Delete the catalog "${s.name}"${s.type === 'local' ? ` and the ${s.appCount} apps in it` : ''}? Sites already deployed from it keep running.`)) return;
+        try { await api('DELETE', `/api/catalog/sources/${s.id}`); load(); reloadPage(); } catch (ex) { toast(ex.message, 'error'); }
+      });
+    };
+    const after = () => { load(); reloadPage(); };
+    function sourceForm(s, type) {
+      const editing = !!s;
+      type = s ? s.type : type;
+      modal(`<h2>${editing ? 'Edit catalog' : type === 'local' ? 'New catalog' : 'Add catalog from URL'}</h2>
+        <form id="src-form">
+          <label class="field"><span>Name</span><input type="text" name="name" value="${esc(s && s.name)}" required maxlength="60" placeholder="e.g. Team apps, Homelab, Games">
+            <small>Shown on every app from this catalog.</small></label>
+          ${type === 'remote' ? `
+          <label class="field"><span>URL</span><input type="text" name="url" value="${esc(s && s.url)}" required placeholder="https://example.com/hive-catalog.json  or  https://github.com/user/my-catalog.git">
+            <small>A JSON catalog file, or a git repo with <code>hive-catalog.json</code> at its root (private repos use your Git credentials). Refreshed every 6 hours.</small></label>
+          <label class="field"><span>Branch</span><input type="text" name="branch" value="${esc(s && s.branch)}" placeholder="default branch (git only)"></label>` : ''}
+          ${type === 'local' ? `<label class="field"><span>Description</span><input type="text" name="description" value="${esc(s && s.description)}" placeholder="optional"></label>` : ''}
+          <div id="src-err"></div>
+          <div class="modal-foot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary">${editing ? 'Save' : type === 'local' ? 'Create' : 'Add &amp; load'}</button></div>
+        </form>`, {
+        onMount: (fm, fclose) => {
+          $('#src-form', fm).onsubmit = async (e) => {
+            e.preventDefault();
+            const body = formData(e.target);
+            const btn = $('button.primary', fm);
+            btn.disabled = true;
+            try {
+              if (editing) await api('PUT', `/api/catalog/sources/${s.id}`, body);
+              else await api('POST', '/api/catalog/sources', { ...body, type });
+              toast(editing ? 'Saved' : type === 'local' ? 'Catalog created — use + Add app to fill it' : 'Catalog added — loading apps…', 'ok');
+              fclose();
+              after();
+            } catch (ex) {
+              $('#src-err', fm).innerHTML = `<div class="alert error" style="white-space:pre-wrap">${esc(ex.message)}</div>`;
+            } finally { btn.disabled = false; }
+          };
+        },
+      });
+    }
+    function importForm(s) {
+      modal(`<h2>Import apps into "${esc(s.name)}"</h2>
+        <form id="imp-form">
+          <label class="field"><span>Catalog JSON</span><textarea name="text" rows="14" required placeholder='{ "apps": [ { "name": "My site", "repoUrl": "https://github.com/me/site.git", "category": "Websites" } ] }'></textarea>
+            <small>Paste a catalog (for example one you exported). Apps are added to this catalog.</small></label>
+          <div class="modal-foot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary">Import</button></div>
+        </form>`, {
+        onMount: (fm, fclose) => {
+          $('#imp-form', fm).onsubmit = async (e) => {
+            e.preventDefault();
+            try {
+              const r = await api('POST', `/api/catalog/sources/${s.id}/import`, formData(e.target));
+              toast(`Imported ${r.added} apps${r.skipped ? `, skipped ${r.skipped}` : ''}`, 'ok');
+              fclose();
+              after();
+            } catch (ex) { toast(ex.message, 'error'); }
+          };
+        },
+      });
+    }
+    $('#src-local', m).onclick = () => sourceForm(null, 'local');
+    $('#src-remote', m).onclick = () => sourceForm(null, 'remote');
+    load().catch((ex) => { $('#src-list', m).innerHTML = `<div class="alert error">${esc(ex.message)}</div>`; });
+    return close;
   }
 
   // ------------------------------------------------------------------ files

@@ -6,6 +6,7 @@ It ships as one container image that runs under **any container runtime**: Docke
 
 - **Web UI** to add any number of repos from any git host (GitHub, GitLab, Bitbucket, Gitea/Forgejo/Codeberg, Azure DevOps, or self-hosted). HTTPS repos use tokens and SSH repos use a deploy key.
 - **Git tokens.** Stored encrypted. Each site picks up the matching token by host automatically.
+- **App catalog.** 70+ ready-to-deploy apps, games, dashboards and website templates in one click. Add your own catalogs (from a URL, a git repo, or by hand), each with a name you choose.
 - **Static sites or apps.** Optional install and build commands (`npm ci`, `npm run build`, …), a publish folder (`dist`, `build`, …), SPA fallback, or a start command that keeps a server process running (Node/Express, Next.js standalone, …).
 - **Auto-deploy** from a push webhook or a polling interval.
 - **Clustering.** Join more machines to spread your sites over them, run several copies of a site, and move sites automatically off a machine that goes down. Any node answers for any site.
@@ -25,7 +26,7 @@ It ships as one container image that runs under **any container runtime**: Docke
 - [Run it anywhere](#run-it-anywhere)
 - [Clustering](#clustering)
 - [Ports & addresses](#ports--addresses)
-- [Using it](#using-it)
+- [Using it](#using-it) · [App catalog](#app-catalog)
 - [Cloudflare Tunnels](#cloudflare-tunnels-per-user)
 - [Permissions](#permissions) · [SSO](#sso-setup-oidc) · [Reverse proxy](#reverse-proxy--https)
 - [Storage requirements](#storage-requirements) · [Data & backup](#data--backup)
@@ -229,6 +230,68 @@ If you reach the sites through a reverse proxy, set **Settings → Sites URL** (
 
 The image includes Node 22, npm, git and ssh. For another runtime (Python, PHP, Hugo, …), extend the image: `FROM ghcr.io/nulljayden/poskill-hive` plus your `apt-get install`.
 
+## App catalog
+
+**App Catalog** in the sidebar lists apps you can deploy in one click. Search, filter by category or catalog, press **Deploy**, check the prefilled site form and confirm. The new site gets a free slug (`2048`, `2048-2`, …). Apps you already run show an **Installed** badge.
+
+The built-in **Hive Official** catalog has 70+ entries:
+
+| Category | Examples |
+|---|---|
+| Games | 2048, Hextris, Tetris, Pac-Man, HexGL, A Dark Room, T-Rex Runner, Space Invaders, Minesweeper… |
+| Tools | CyberChef, JS Paint, Swagger UI, draw.io, IT-Tools, PairDrop, City Roads |
+| Dashboards | Uptime Kuma, Dashy, Homer, AdminLTE, SB Admin |
+| Website templates | 24 Start Bootstrap themes (Agency, Freelancer, Resume, Clean Blog, Landing Page…), HTML5 Boilerplate, Bulma |
+| Docs & presentations | reveal.js, impress.js, Docsify |
+| Productivity / starters | TiddlyWiki, TodoMVC, Express / Node.js starters |
+
+A few apps (IT-Tools, Dashy, Homer) build from source and need 2–4 GB of RAM while building. Apps that keep data on disk (Uptime Kuma, TiddlyWiki) should be **pinned** to one node in a cluster.
+
+### Your own catalogs
+
+**Manage catalogs** (needs the `catalog.manage` permission) lets you:
+
+- **+ New catalog.** Give it a name ("My apps", "Team projects", …), then use **+ Add app** to add any repo with its name, icon, category and build settings. **+ Add app** can also create the catalog on the fly.
+- **+ Add catalog from URL.** Give it a name and point it at either:
+  - a catalog JSON file (`https://example.com/hive-catalog.json`), or
+  - a git repo (any host; private repos use your Git credentials) with `hive-catalog.json` (or `catalog.json`) at its root.
+
+  URL catalogs refresh every 6 hours, or on demand with **↻**.
+- Rename, turn off or delete catalogs. The built-in one can be renamed or turned off, but not deleted. Deleting a catalog never touches sites already deployed from it.
+- **Export** any catalog as `hive-catalog.json` (to share it or host it in a repo), and **Import** a pasted catalog into one of your own.
+
+Catalog file format (a bare array of apps works too):
+
+```json
+{
+  "name": "Team apps",
+  "apps": [
+    {
+      "name": "Company site",
+      "repoUrl": "https://github.com/acme/site.git",
+      "category": "Websites",
+      "icon": "🏢",
+      "description": "Our marketing site",
+      "installCommand": "npm ci",
+      "buildCommand": "npm run build",
+      "subdir": "dist",
+      "spa": true
+    },
+    {
+      "name": "API",
+      "repoUrl": "git@gitlab.com:acme/api.git",
+      "branch": "main",
+      "mode": "node",
+      "installCommand": "npm ci --omit=dev",
+      "startCommand": "node server.js",
+      "env": { "LOG_LEVEL": "info" }
+    }
+  ]
+}
+```
+
+Fields: `name` and `repoUrl` are required. Optional: `id`, `icon` (emoji or `https://` image), `category`, `description`, `branch`, `mode` (`static` or `node`), `subdir`, `installCommand`, `buildCommand`, `startCommand` (required for `node`), `spa`, `env` (object or `KEY=value` lines), `homepage`, `notes` (shown before deploying), `tags`. Invalid entries are skipped and counted.
+
 ## Cloudflare Tunnels (per user)
 
 Each user with the `tunnels.manage` permission connects **their own** Cloudflare account on the **Tunnels** page. Users can't see or change each other's tunnels; admins see all of them.
@@ -259,6 +322,7 @@ Each user with the `tunnels.manage` permission connects **their own** Cloudflare
 | `files.read` / `files.write` | File browser read / write (on every node) |
 | `terminal` | Shell in the container (on every node). **This is effectively full access**, so only give it to people you trust |
 | `tunnels.manage` | Connect **their own** Cloudflare account and publish sites through **their own** tunnels |
+| `catalog.manage` | Add, rename and delete app catalogs and the apps in your own catalogs (deploying from the catalog needs `sites.manage`) |
 | `cluster.manage` | Start/join/leave a cluster, drain and remove nodes |
 | `users.manage` | Manage users (non-admins can only grant permissions they have themselves) |
 | `settings.manage` | SSO & system settings |
