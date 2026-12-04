@@ -1,0 +1,104 @@
+# Poskill Hive on Kubernetes (k3s, k8s, MicroK8s, Talos, OpenShift...).
+#   kubectl create namespace hive
+#   kubectl -n hive create secret generic hive-cluster --from-literal=secret="$(openssl rand -base64 24)"
+#   kubectl -n hive apply -f hive.yaml
+#
+# A StatefulSet: pod hive-0 is the primary, every other pod joins it as a worker.
+# Scale with `kubectl -n hive scale statefulset hive --replicas=N`; sites are spread
+# over the pods by Hive's scheduler (Cluster page). Each pod has its own volume.
+apiVersion: v1
+kind: Service
+metadata:
+  name: hive
+  labels: { app: hive }
+spec:
+  clusterIP: None            # headless: stable names hive-0.hive, hive-1.hive, ...
+  publishNotReadyAddresses: true
+  selector: { app: hive }
+  ports:
+    - { name: admin, port: 38080 }
+    - { name: sites, port: 38081 }
+---
+# Admin UI: always the primary pod
+apiVersion: v1
+kind: Service
+metadata:
+  name: hive-admin
+spec:
+  selector:
+    app: hive
+    statefulset.kubernetes.io/pod-name: hive-0
+  ports:
+    - { name: http, port: 80, targetPort: 38080 }
+---
+# Sites: any pod can answer for any site (it forwards to a pod that runs it)
+apiVersion: v1
+kind: Service
+metadata:
+  name: hive-sites
+spec:
+  selector: { app: hive }
+  ports:
+    - { name: http, port: 80, targetPort: 38081 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: hive
+spec:
+  serviceName: hive
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: { app: hive }
+  template:
+    metadata:
+      labels: { app: hive }
+    spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: hive
+          image: ghcr.io/nulljayden/poskill-hive:latest
+          # hive-0 -> primary, the rest -> workers of hive-0
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              if [ "${POD_NAME##*-}" = "0" ]; then export HIVE_ROLE=primary; else export HIVE_ROLE=worker; fi
+              exec /usr/bin/tini -- hive-entrypoint node src/server.js
+          env:
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: HIVE_NODE_NAME
+              value: "$(POD_NAME)"
+            - name: HIVE_ADVERTISE_URL
+              value: "http://$(POD_NAME).hive:38080"
+            - name: HIVE_PRIMARY_URL
+              value: "http://hive-0.hive:38080"
+            - name: HIVE_CLUSTER_SECRET
+              valueFrom: { secretKeyRef: { name: hive-cluster, key: secret } }
+            - name: HIVE_TRUST_PROXY
+              value: "true"
+          ports:
+            - { name: admin, containerPort: 38080 }
+            - { name: sites, containerPort: 38081 }
+          readinessProbe:
+            exec: { command: ["node", "/app/src/healthcheck.js"] }
+            periodSeconds: 10
+          livenessProbe:
+            exec: { command: ["node", "/app/src/healthcheck.js"] }
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests: { storage: 10Gi }

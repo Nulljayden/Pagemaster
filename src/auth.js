@@ -3,7 +3,7 @@ const bcrypt = require('bcryptjs');
 const config = require('./config');
 const { db, save, id, PERMISSIONS } = require('./db');
 
-const COOKIE = 'pm_session';
+const COOKIE = 'hive_session';
 
 function ensureDefaultAdmin() {
   const d = db();
@@ -119,7 +119,7 @@ function requirePerm(perm) {
 // which browsers will not send cross-site without a CORS preflight.
 function csrfGuard(req, res, next) {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
-  if (req.get('x-pagemaster') !== '1') return res.status(403).json({ error: 'Missing CSRF header' });
+  if (req.get('x-hive') !== '1') return res.status(403).json({ error: 'Missing CSRF header' });
   next();
 }
 

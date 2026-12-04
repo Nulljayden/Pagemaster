@@ -4,3 +4,4 @@ node_modules
 data
 *.md
 docker-compose*.yml
+deploy

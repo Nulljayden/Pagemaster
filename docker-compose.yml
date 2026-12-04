@@ -1,29 +1,34 @@
-# Pagemaster - multi-repo web hosting panel
-# Works with: docker compose, TrueNAS SCALE (Apps > Discover > Custom App > Install via YAML),
-# Portainer, Dockge, or Docker inside a Proxmox LXC/VM.
+# Poskill Hive - single node.
+# Works with: docker compose, podman compose, TrueNAS SCALE (Apps > Discover >
+# Custom App > Install via YAML), Portainer, Dockge, Unraid (Compose Manager),
+# Synology Container Manager, or Docker inside a Proxmox LXC/VM.
+# For a cluster, see deploy/cluster/. For Kubernetes, deploy/kubernetes/.
 services:
-  pagemaster:
-    image: ghcr.io/nulljayden/pagemaster:latest
+  hive:
+    image: ghcr.io/nulljayden/poskill-hive:latest
     # To build locally instead of pulling, comment `image` and uncomment:
     # build: .
-    container_name: pagemaster
+    container_name: hive
     restart: unless-stopped
     environment:
       - TZ=Etc/UTC
-      - ADMIN_PORT=38080           # admin web UI
-      - HOSTING_PORT=38081         # all sites: http://server:38081/<slug>/ (and Cloudflare tunnels)
-      # - TRUST_PROXY=true         # set when behind a reverse proxy (Nginx Proxy Manager, Traefik, Caddy...)
-      # - COOKIE_SECURE=true       # set when the admin UI is only reached over HTTPS
+      - HIVE_ADMIN_PORT=38080       # admin web UI
+      - HIVE_HOSTING_PORT=38081     # all sites: http://server:38081/<slug>/ (and Cloudflare tunnels)
+      # Run as a normal user instead of root (fixes ownership of ./data on start):
+      # - PUID=1000
+      # - PGID=1000
+      # - HIVE_TRUST_PROXY=true     # behind a reverse proxy (Nginx Proxy Manager, Traefik, Caddy...)
+      # - HIVE_COOKIE_SECURE=true   # admin UI only reached over HTTPS
     ports:
-      - "38080:38080"              # admin UI
-      - "38081:38081"              # sites
-      # - "8100-8199:8100-8199"    # only if you use dedicated site ports (Advanced)
+      - "38080:38080"               # admin UI
+      - "38081:38081"               # sites
+      # - "8100-8199:8100-8199"     # only if you use dedicated site ports (Advanced)
     volumes:
-      # TrueNAS: change to a dataset path, e.g. /mnt/tank/apps/pagemaster:/data
+      # TrueNAS: a dataset path, e.g. /mnt/tank/apps/hive:/data
       - ./data:/data
-      # If builds fail with "Permission denied" / code 126 (dataset with exec=off or
-      # ACL mode "Restricted"), keep sites on a Docker volume instead:
-      # - pagemaster-sites:/data/sites
+      # If builds fail with "Permission denied" / code 126 (storage with exec=off or
+      # ACL mode "Restricted"), keep sites on a named volume instead:
+      # - hive-sites:/data/sites
 
 # volumes:
-#   pagemaster-sites:
+#   hive-sites:

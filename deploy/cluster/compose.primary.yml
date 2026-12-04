@@ -1,0 +1,21 @@
+# Poskill Hive cluster - PRIMARY node (run this on the first machine).
+#   docker compose -f compose.primary.yml up -d
+# Then copy the join token from the admin UI (Cluster page), or set the same
+# HIVE_CLUSTER_SECRET on every node as below and use compose.worker.yml.
+services:
+  hive:
+    image: ghcr.io/nulljayden/poskill-hive:latest
+    container_name: hive
+    restart: unless-stopped
+    environment:
+      - HIVE_ROLE=primary
+      - HIVE_NODE_NAME=node1
+      # How the other machines reach THIS machine's admin port (LAN IP or hostname)
+      - HIVE_ADVERTISE_URL=http://192.168.1.10:38080
+      # Shared secret for the whole cluster: change it! (e.g. `openssl rand -base64 24`)
+      - HIVE_CLUSTER_SECRET=change-me-to-a-long-random-string
+    ports:
+      - "38080:38080"   # admin UI + cluster traffic (must be reachable from the other nodes)
+      - "38081:38081"   # sites
+    volumes:
+      - ./data:/data

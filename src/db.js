@@ -1,11 +1,13 @@
 // Simple JSON-file database stored on the /data volume.
 // Small, dependency-free and easy to back up (just copy /data).
+// Every node in a cluster has its own file; the primary's holds the cluster config.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const config = require('./config');
 
-const DB_FILE = path.join(config.DATA_DIR, 'pagemaster.json');
+const DB_FILE = path.join(config.DATA_DIR, 'hive.json');
+const LEGACY_DB_FILE = path.join(config.DATA_DIR, 'pagemaster.json');
 const KEY_FILE = path.join(config.DATA_DIR, 'secret.key');
 
 const PERMISSIONS = {
@@ -17,6 +19,7 @@ const PERMISSIONS = {
   'files.write': 'Upload, edit, rename and delete files',
   'terminal': 'Use the built-in shell (full container access)',
   'tunnels.manage': 'Connect your own Cloudflare account and publish sites through your tunnels',
+  'cluster.manage': 'Add and remove cluster nodes, move sites between nodes',
   'users.manage': 'Manage users and permissions',
   'settings.manage': 'Change SSO and system settings',
 };
@@ -71,8 +74,22 @@ function decrypt(blob) {
   return Buffer.concat([d.update(Buffer.from(enc, 'hex')), d.final()]).toString('utf8');
 }
 
+// Runtime fields that used to live on the site record and now belong to the
+// node running it (state.instances[siteId]).
+const INSTANCE_FIELDS = ['status', 'lastDeploy', 'lastCommit', 'lastError', 'lastCheck', 'buildOk', 'internalPort'];
+
+function migrate() {
+  // Pagemaster -> Poskill Hive: same format, new file name (old one kept as a backup)
+  if (!fs.existsSync(DB_FILE) && fs.existsSync(LEGACY_DB_FILE)) {
+    fs.copyFileSync(LEGACY_DB_FILE, DB_FILE);
+    fs.renameSync(LEGACY_DB_FILE, LEGACY_DB_FILE + '.migrated');
+    console.log('[db] Migrated pagemaster.json -> hive.json (backup: pagemaster.json.migrated)');
+  }
+}
+
 function load() {
   ensureDirs();
+  migrate();
   if (fs.existsSync(DB_FILE)) {
     state = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
   } else {
@@ -83,6 +100,33 @@ function load() {
   state.sites = state.sites || [];
   state.credentials = state.credentials || [];
   state.tunnels = state.tunnels || [];
+  state.instances = state.instances || {}; // siteId -> what runs on THIS node
+  state.nodes = state.nodes || [];         // cluster members (primary only)
+  state.cluster = Object.assign({ role: 'standalone' }, state.cluster || {});
+  state.node = state.node || {};
+  if (!state.node.id) state.node.id = crypto.randomBytes(6).toString('hex');
+  if (!state.node.name) state.node.name = config.NODE_NAME;
+
+  for (const s of state.sites) {
+    if (!s.rev) s.rev = 1;
+    if (!s.deployGen) s.deployGen = 0;
+    if (!s.placement) s.placement = { mode: 'auto', replicas: 1, nodes: [] };
+    if (!Array.isArray(s.assigned)) s.assigned = [state.node.id];
+    // Older single-node data: move runtime fields into this node's instance
+    if (!state.instances[s.id] && (s.status || s.lastDeploy)) {
+      const inst = { appliedRev: s.rev, appliedGen: s.deployGen };
+      for (const k of INSTANCE_FIELDS) if (s[k] !== undefined) inst[k] = s[k];
+      state.instances[s.id] = inst;
+    }
+    for (const k of INSTANCE_FIELDS) delete s[k];
+  }
+  for (const [sid, inst] of Object.entries(state.instances)) {
+    if (!inst.config) {
+      const site = state.sites.find((x) => x.id === sid);
+      if (site) inst.config = JSON.parse(JSON.stringify(site));
+      else delete state.instances[sid];
+    }
+  }
   state.settings = Object.assign({}, DEFAULT_SETTINGS, state.settings || {});
   state.settings.sso = Object.assign({}, DEFAULT_SETTINGS.sso, state.settings.sso || {});
 
@@ -108,4 +152,4 @@ function id() {
   return crypto.randomBytes(8).toString('hex');
 }
 
-module.exports = { db, load, save, id, encrypt, decrypt, PERMISSIONS };
+module.exports = { db, load, save, id, encrypt, decrypt, PERMISSIONS, DB_FILE };

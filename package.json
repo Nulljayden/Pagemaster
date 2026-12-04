@@ -1,7 +1,7 @@
 {
-  "name": "pagemaster",
-  "version": "1.0.0",
-  "description": "Self-hosted multi-repo web hosting panel with file browser, terminal, users and SSO",
+  "name": "poskill-hive",
+  "version": "2.0.0",
+  "description": "Poskill Hive: self-hosted multi-repo web hosting with clustering, file browser, terminal, users/SSO and Cloudflare Tunnels",
   "main": "src/server.js",
   "private": true,
   "license": "MIT",

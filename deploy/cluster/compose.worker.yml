@@ -1,0 +1,23 @@
+# Poskill Hive cluster - WORKER node (run this on each additional machine).
+#   docker compose -f compose.worker.yml up -d
+# Either give it the join token from the primary's Cluster page (HIVE_JOIN_TOKEN),
+# or the primary's address + the shared secret (HIVE_PRIMARY_URL + HIVE_CLUSTER_SECRET).
+services:
+  hive:
+    image: ghcr.io/nulljayden/poskill-hive:latest
+    container_name: hive
+    restart: unless-stopped
+    environment:
+      - HIVE_ROLE=worker
+      - HIVE_NODE_NAME=node2
+      # How the primary reaches THIS machine's admin port
+      - HIVE_ADVERTISE_URL=http://192.168.1.11:38080
+      - HIVE_PRIMARY_URL=http://192.168.1.10:38080
+      - HIVE_CLUSTER_SECRET=change-me-to-a-long-random-string
+      # ...or instead of the two lines above:
+      # - HIVE_JOIN_TOKEN=HIVE1.xxxxx
+    ports:
+      - "38080:38080"   # cluster traffic from the primary (+ a local admin login)
+      - "38081:38081"   # sites: every node can serve every site
+    volumes:
+      - ./data:/data

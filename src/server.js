@@ -1,3 +1,5 @@
+// http-proxy uses a deprecated Node API (harmless); keep the logs clean
+process.noDeprecation = true;
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
@@ -9,19 +11,24 @@ const config = require('./config');
 const store = require('./db');
 const auth = require('./auth');
 const sso = require('./sso');
+const { db, save, id, encrypt, PERMISSIONS } = store;
+
+store.load();
+auth.ensureDefaultAdmin();
+
+const agent = require('./agent');
+const cluster = require('./cluster');
 const sites = require('./sites');
+const hosting = require('./hosting');
 const files = require('./files');
 const terminal = require('./terminal');
 const cloudflare = require('./cloudflare');
 
-const { db, save, id, encrypt, PERMISSIONS } = store;
-
 // Build id of this image (set by CI). Used to version the UI's script/style URLs so
 // browsers and Cloudflare never serve an old app.js after an update.
-const BUILD = (process.env.PAGEMASTER_BUILD || 'dev').slice(0, 7);
+const BUILD = config.BUILD;
 const ASSET_VERSION = BUILD === 'dev' ? Date.now().toString(36) : BUILD;
-store.load();
-auth.ensureDefaultAdmin();
+const VERSION = require('../package.json').version;
 
 const app = express();
 app.disable('x-powered-by');
@@ -37,6 +44,11 @@ app.use((req, res, next) => {
 
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const json = express.json({ limit: '1mb' });
+
+// ------------------------------------------------------------------ node-to-node (cluster)
+app.use('/cluster/v1/files', cluster.requireSigned, files.router());
+app.use('/cluster/v1', cluster.router(express));
+app.get('/api/health', (_req, res) => res.json({ ok: true, role: cluster.role(), version: VERSION, build: BUILD }));
 
 // ------------------------------------------------------------------ webhooks (no login, secret in URL)
 app.post('/hooks/:id/:secret', (req, res) => {
@@ -55,7 +67,11 @@ app.use('/api', auth.csrfGuard);
 
 app.get('/api/public', (_req, res) => {
   const s = db().settings.sso;
-  res.json({ sso: { enabled: !!(s.enabled && s.issuer && s.clientId), label: s.label || 'Sign in with SSO' } });
+  res.json({
+    product: config.PRODUCT,
+    role: cluster.role(),
+    sso: { enabled: !!(s.enabled && s.issuer && s.clientId), label: s.label || 'Sign in with SSO' },
+  });
 });
 
 app.post('/api/login', json, (req, res) => {
@@ -102,7 +118,13 @@ app.post('/api/account/username', auth.requireAuth, json, (req, res) => {
 // ------------------------------------------------------------------ system info
 app.get('/api/system', auth.requireAuth, (_req, res) => {
   const d = db();
+  const c = cluster.info();
   res.json({
+    product: config.PRODUCT,
+    cluster: {
+      role: c.role, nodeId: c.nodeId, nodeName: c.nodeName, primaryUrl: c.primaryUrl || '',
+      nodes: cluster.allNodes().map((n) => ({ id: n.id, name: n.name, online: cluster.online(n.id), self: n.id === c.nodeId })),
+    },
     adminPort: config.ADMIN_PORT,
     hostingPort: config.HOSTING_PORT,
     hostingPublicPort: config.HOSTING_PUBLIC_PORT,
@@ -110,14 +132,20 @@ app.get('/api/system', auth.requireAuth, (_req, res) => {
     sitePortRange: config.SITE_PORT_RANGE,
     usedPorts: d.sites.filter((s) => s.port).map((s) => ({ port: s.port, site: s.name })),
     sitesBaseDomain: d.settings.sitesBaseDomain || '',
-    storage: { ...sites.getStorageCheck(), fix: sites.STORAGE_FIX },
-    version: require('../package.json').version,
+    storage: { ...agent.getStorageCheck(), fix: agent.STORAGE_FIX },
+    version: VERSION,
     build: BUILD,
   });
 });
 
 // ------------------------------------------------------------------ sites
 const P = auth.requirePerm;
+// Workers get sites, credentials and tunnels from the primary: manage them there.
+function notOnWorker(req, res, next) {
+  if (!cluster.isWorker()) return next();
+  res.status(409).json({ error: `This node is a cluster worker. Manage sites on the primary: ${db().cluster.primaryUrl}` });
+}
+app.use(['/api/sites', '/api/credentials', '/api/ssh', '/api/tunnels', '/api/cloudflare'], notOnWorker);
 function siteOut(req, s) {
   const o = sites.info(s);
   if (auth.can(req.user, 'sites.manage')) {
@@ -127,9 +155,7 @@ function siteOut(req, s) {
   return o;
 }
 function findSite(req) {
-  const s = db().sites.find((x) => x.id === req.params.id);
-  if (!s) throw Object.assign(new Error('Site not found'), { status: 404 });
-  return s;
+  return sites.find(req.params.id);
 }
 
 app.get('/api/sites', P('sites.view'), (req, res) => res.json(db().sites.map((s) => siteOut(req, s))));
@@ -149,25 +175,27 @@ app.post('/api/sites/:id/deploy', P('sites.deploy'), (req, res) => {
   sites.deploy(req.params.id);
   res.json({ ok: true });
 });
-app.post('/api/sites/:id/start', P('sites.deploy'), wrap(async (req, res) => {
-  findSite(req);
-  await sites.setEnabled(req.params.id, true);
+app.post('/api/sites/:id/start', P('sites.deploy'), (req, res) => {
+  sites.setEnabled(findSite(req).id, true);
   res.json({ ok: true });
-}));
-app.post('/api/sites/:id/stop', P('sites.deploy'), wrap(async (req, res) => {
-  findSite(req);
-  await sites.setEnabled(req.params.id, false);
+});
+app.post('/api/sites/:id/stop', P('sites.deploy'), (req, res) => {
+  sites.setEnabled(findSite(req).id, false);
   res.json({ ok: true });
-}));
+});
 app.post('/api/sites/:id/webhook/rotate', P('sites.manage'), (req, res) => {
   const s = findSite(req);
   s.webhookSecret = crypto.randomBytes(16).toString('hex');
   save();
   res.json(siteOut(req, s));
 });
-app.get('/api/sites/:id/log', P('sites.view'), (req, res) => {
-  res.type('text/plain').send(sites.readLog(findSite(req)));
-});
+// ?node=<id> reads the log of the site's copy on that cluster node
+app.get('/api/sites/:id/log', P('sites.view'), wrap(async (req, res) => {
+  const s = findSite(req);
+  const node = req.query.node || (s.assigned || []).find((n) => n === cluster.selfId()) || (s.assigned || [])[0];
+  const text = !node || node === cluster.selfId() ? agent.readLog(s.id) : await cluster.remoteLog(node, s.id, auth.publicUser(req.user));
+  res.type('text/plain').send(text);
+}));
 
 // ------------------------------------------------------------------ git credentials
 const HOST_DEFAULT_USER = {
@@ -209,8 +237,11 @@ app.put('/api/credentials/:id', P('credentials.manage'), json, (req, res) => {
 app.delete('/api/credentials/:id', P('credentials.manage'), (req, res) => {
   const d = db();
   d.credentials = d.credentials.filter((x) => x.id !== req.params.id);
-  for (const s of d.sites) if (s.credentialId === req.params.id) s.credentialId = 'auto';
+  for (const s of d.sites) {
+    if (s.credentialId === req.params.id) { s.credentialId = 'auto'; s.rev = (s.rev || 1) + 1; }
+  }
   save();
+  cluster.changed();
   res.json({ ok: true });
 });
 
@@ -223,7 +254,7 @@ app.get('/api/ssh', P('credentials.manage'), (_req, res) => {
 app.post('/api/ssh/generate', P('credentials.manage'), (_req, res) => {
   fs.rmSync(SSH_KEY, { force: true });
   fs.rmSync(SSH_KEY + '.pub', { force: true });
-  execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-C', 'pagemaster', '-f', SSH_KEY]);
+  execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-C', 'poskill-hive', '-f', SSH_KEY]);
   res.json({ publicKey: fs.readFileSync(SSH_KEY + '.pub', 'utf8').trim() });
 });
 
@@ -325,7 +356,7 @@ app.put('/api/settings', P('settings.manage'), json, (req, res) => {
   const b = req.body || {};
   if (b.publicUrl !== undefined) {
     const u = String(b.publicUrl).trim().replace(/\/+$/, '');
-    if (u && !/^https?:\/\/[^\s/]+$/.test(u)) return res.status(400).json({ error: 'Public URL must be like https://pagemaster.example.com' });
+    if (u && !/^https?:\/\/[^\s/]+$/.test(u)) return res.status(400).json({ error: 'Public URL must be like https://hive.example.com' });
     s.publicUrl = u;
   }
   if (b.sitesUrl !== undefined) {
@@ -368,13 +399,14 @@ app.put('/api/settings', P('settings.manage'), json, (req, res) => {
     sso.resetClient();
   }
   save();
+  cluster.changed(); // routing table (base domain, public URL) changed for all nodes
   res.json(settingsOut(req));
 });
 
 // ------------------------------------------------------------------ cloudflare tunnels (per user)
 const T = P('tunnels.manage');
 app.post('/api/cloudflare/inspect', T, json, wrap(async (req, res) => res.json(await cloudflare.inspectToken(String(req.body.apiToken || '').trim()))));
-app.get('/api/tunnels', T, (req, res) => res.json(cloudflare.list(req.user)));
+app.get('/api/tunnels', T, (req, res) => res.json(cloudflare.list(req.user).map((t) => ({ ...t, connectors: cluster.tunnelConnectors(t.id) }))));
 app.get('/api/tunnels/sites', T, (_req, res) => res.json(db().sites.map((s) => ({ id: s.id, name: s.name, slug: s.slug }))));
 app.post('/api/tunnels', T, json, wrap(async (req, res) => res.json(await cloudflare.create(req.user, req.body))));
 app.delete('/api/tunnels/:id', T, wrap(async (req, res) => res.json(await cloudflare.remove(req.user, req.params.id))));
@@ -390,8 +422,23 @@ app.post('/api/tunnels/:id/routes', T, json, wrap(async (req, res) => res.json(a
 app.delete('/api/tunnels/:id/routes/:rid', T, wrap(async (req, res) => res.json(await cloudflare.removeRoute(req.user, req.params.id, req.params.rid))));
 app.get('/api/tunnels/:id/log', T, (req, res) => res.type('text/plain').send(cloudflare.readLog(req.user, req.params.id)));
 
-// ------------------------------------------------------------------ files
-app.use('/api/files', files.router());
+// ------------------------------------------------------------------ cluster
+const C = P('cluster.manage');
+app.get('/api/cluster', C, (_req, res) => res.json(cluster.info()));
+app.post('/api/cluster/init', C, json, (req, res) => {
+  cluster.initPrimary({ advertiseUrl: req.body.advertiseUrl, name: req.body.name });
+  res.json(cluster.info());
+});
+app.post('/api/cluster/join', C, json, wrap(async (req, res) => res.json(await cluster.join({
+  token: req.body.token, advertiseUrl: req.body.advertiseUrl, name: req.body.name,
+}))));
+app.post('/api/cluster/leave', C, wrap(async (_req, res) => res.json(await cluster.leave())));
+app.put('/api/cluster/settings', C, json, (req, res) => res.json(cluster.updateSettings(req.body || {})));
+app.put('/api/cluster/nodes/:id', C, json, (req, res) => res.json(cluster.updateNode(req.params.id, req.body || {})));
+app.delete('/api/cluster/nodes/:id', C, (req, res) => res.json(cluster.removeNode(req.params.id)));
+
+// ------------------------------------------------------------------ files (?node=<id> for another cluster node)
+app.use('/api/files', P('files.read'), cluster.filesProxy, files.router());
 
 // ------------------------------------------------------------------ static UI
 // The page itself is never cached; it points at versioned asset URLs (?v=<build>).
@@ -414,21 +461,59 @@ app.use((err, req, res, _next) => {
 });
 
 // ------------------------------------------------------------------ start
-const adminServer = http.createServer(app);
-terminal.attach(adminServer);
-adminServer.listen(config.ADMIN_PORT, '0.0.0.0', () => console.log(`[pagemaster] Admin UI on port ${config.ADMIN_PORT}`));
+// Site traffic forwarded by another cluster node arrives on the admin port under
+// /cluster/v1/serve/<original path>, signed with the cluster secret.
+const SERVE = '/cluster/v1/serve';
+function forwarded(req) {
+  if (!req.url.startsWith(SERVE + '/')) return false;
+  const rest = req.url.slice(SERVE.length);
+  if (!cluster.verify(req, SERVE + rest)) return 'denied';
+  req.url = rest;
+  return { preview: req.headers['x-hive-preview'] === '1' };
+}
 
-const hostingServer = http.createServer(sites.hostingHandler);
-hostingServer.on('upgrade', sites.hostingUpgrade);
-hostingServer.listen(config.HOSTING_PORT, '0.0.0.0', () => console.log(`[pagemaster] Shared site hosting on port ${config.HOSTING_PORT}`));
+const adminServer = http.createServer((req, res) => {
+  const f = forwarded(req);
+  if (f === 'denied') { res.writeHead(403, { 'Content-Type': 'text/plain' }); return res.end('Bad cluster signature'); }
+  if (f) return hosting.handle(req, res, { localOnly: true, preview: f.preview });
+  app(req, res);
+});
+adminServer.on('upgrade', (req, socket, head) => {
+  const f = forwarded(req);
+  if (f === 'denied') return socket.destroy();
+  if (f) return hosting.upgrade(req, socket, head, { localOnly: true });
+  if (!terminal.handleUpgrade(req, socket, head)) socket.destroy();
+});
+adminServer.listen(config.ADMIN_PORT, config.BIND, () => console.log(`[hive] Admin UI on port ${config.ADMIN_PORT}`));
 
-sites.startAll().catch((e) => console.error('[sites] startup error', e));
+const hostingServer = http.createServer((req, res) => hosting.handle(req, res));
+hostingServer.on('upgrade', (req, socket, head) => hosting.upgrade(req, socket, head));
+hostingServer.listen(config.HOSTING_PORT, config.BIND, () => console.log(`[hive] Shared site hosting on port ${config.HOSTING_PORT}`));
+
+for (const srv of [adminServer, hostingServer]) {
+  srv.on('error', (e) => {
+    console.error(`[hive] cannot listen: ${e.message}`);
+    process.exit(1);
+  });
+}
+
+console.log(`[hive] ${config.PRODUCT} ${VERSION} (build ${BUILD}), node "${db().node.name}", data in ${config.DATA_DIR}, uid ${process.getuid ? process.getuid() : '?'}`);
+agent.startAll()
+  .catch((e) => console.error('[sites] startup error', e))
+  .then(() => cluster.start());
 cloudflare.startAll();
 
-async function stop() {
-  console.log('[pagemaster] shutting down');
-  await Promise.all([sites.shutdown(), cloudflare.shutdown()]);
+let stopping = false;
+async function stop(sig) {
+  if (stopping) return;
+  stopping = true;
+  console.log(`[hive] ${sig}: shutting down`);
+  setTimeout(() => process.exit(0), 15000).unref();
+  cluster.stop();
+  adminServer.close();
+  hostingServer.close();
+  await Promise.all([agent.shutdown(), cloudflare.shutdown()]).catch(() => {});
   process.exit(0);
 }
-process.on('SIGTERM', stop);
-process.on('SIGINT', stop);
+process.on('SIGTERM', () => stop('SIGTERM'));
+process.on('SIGINT', () => stop('SIGINT'));

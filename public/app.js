@@ -1,15 +1,16 @@
-/* Pagemaster web UI - plain JS, no build step. */
+/* Poskill Hive web UI - plain JS, no build step. */
 (() => {
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const app = $('#app');
 
-  const state = { user: null, permissions: {}, system: null, page: 'sites', timer: null, term: null, filesPath: '/' };
+  const state = { user: null, permissions: {}, system: null, page: 'sites', timer: null, term: null, filesPath: '/', filesNode: '', termNode: '' };
+  const LOGO = '<div class="brand-logo"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 2 21 7v10l-9 5-9-5V7z" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/><path d="M12 8.5 15 10.2v3.6L12 15.5 9 13.8v-3.6z" fill="currentColor"/></svg></div>';
 
   // ------------------------------------------------------------------ helpers
   async function api(method, url, body, opts = {}) {
-    const init = { method, headers: { 'x-pagemaster': '1' }, credentials: 'same-origin' };
+    const init = { method, headers: { 'x-hive': '1' }, credentials: 'same-origin' };
     if (body instanceof FormData) init.body = body;
     else if (body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body); }
     const res = await fetch(url, init);
@@ -88,8 +89,8 @@
     try { pub = await api('GET', '/api/public', undefined, { allow401: true }); } catch (_) {}
     app.innerHTML = `
       <div class="login-wrap"><div class="card login">
-        <div class="brand"><div class="brand-logo">P</div>Pagemaster</div>
-        <p class="muted" style="text-align:center;margin-top:0">Sign in to manage your sites</p>
+        <div class="brand">${LOGO}Poskill Hive</div>
+        <p class="muted" style="text-align:center;margin-top:0">Sign in to manage your sites${pub.role === 'worker' ? '<br><b>This node is a cluster worker.</b> Sites are managed on the primary.' : ''}</p>
         ${err ? `<div class="alert error">${esc(err)}</div>` : ''}
         <div id="login-err"></div>
         <form id="login-form">
@@ -116,6 +117,7 @@
     { id: 'files', label: 'Files', icon: '📁', perm: 'files.read' },
     { id: 'terminal', label: 'Terminal', icon: '⌨️', perm: 'terminal' },
     { id: 'tunnels', label: 'Tunnels', icon: '☁️', perm: 'tunnels.manage' },
+    { id: 'cluster', label: 'Cluster', icon: '⬡', perm: 'cluster.manage' },
     { id: 'credentials', label: 'Git Credentials', icon: '🔑', perm: 'credentials.manage' },
     { id: 'users', label: 'Users', icon: '👥', perm: 'users.manage' },
     { id: 'settings', label: 'Settings', icon: '⚙️', perm: 'settings.manage' },
@@ -133,25 +135,44 @@
     }
     renderShell();
     const fromHash = location.hash.slice(1);
-    const allowed = PAGES.filter((p) => !p.perm || can(p.perm));
-    go(allowed.some((p) => p.id === fromHash) ? fromHash : allowed[0].id);
-    if (state.user.mustChangePassword && !sessionStorage.getItem('pm-skip-pw')) passwordPrompt();
+    const allowed = visiblePages();
+    const home = isWorker() && allowed.some((p) => p.id === 'cluster') ? 'cluster' : allowed[0].id;
+    go(allowed.some((p) => p.id === fromHash) ? fromHash : home);
+    if (state.user.mustChangePassword && !sessionStorage.getItem('hive-skip-pw')) passwordPrompt();
   }
+
+  // Cluster helpers
+  const WORKER_HIDDEN = ['sites', 'tunnels', 'credentials'];
+  function isWorker() { return state.system.cluster.role === 'worker'; }
+  function nodes() { return state.system.cluster.nodes || []; }
+  function multiNode() { return nodes().length > 1; }
+  function nodeName(id) { const n = nodes().find((x) => x.id === id); return n ? n.name : id; }
+  function visiblePages() {
+    return PAGES.filter((p) => (!p.perm || can(p.perm)) && !(isWorker() && WORKER_HIDDEN.includes(p.id)));
+  }
+  // <select> of cluster nodes (only shown when there is more than one)
+  function nodePicker(id, selected) {
+    if (!multiNode()) return '';
+    return `<select id="${id}" class="node-pick" title="Cluster node">${nodes().map((n) =>
+      `<option value="${esc(n.id)}" ${n.id === selected ? 'selected' : ''} ${n.online ? '' : 'disabled'}>⬡ ${esc(n.name)}${n.self ? ' (this node)' : ''}${n.online ? '' : ' (offline)'}</option>`).join('')}</select>`;
+  }
+  function nodeQ(id) { return id && multiNode() ? '&node=' + encodeURIComponent(id) : ''; }
 
   function renderShell() {
     const u = state.user;
     app.innerHTML = `
       <div class="layout">
         <aside class="sidebar">
-          <div class="brand"><div class="brand-logo">P</div>Pagemaster</div>
-          <nav class="nav">${PAGES.filter((p) => !p.perm || can(p.perm)).map((p) =>
+          <div class="brand">${LOGO}Hive</div>
+          ${state.system.cluster.role !== 'standalone' ? `<div class="node-chip" title="Cluster role of this node">⬡ ${esc(state.system.cluster.nodeName)} · ${esc(state.system.cluster.role)}</div>` : ''}
+          <nav class="nav">${visiblePages().map((p) =>
             `<a href="#${p.id}" data-page="${p.id}"><span>${p.icon}</span><span>${p.label}</span></a>`).join('')}</nav>
           <div class="spacer"></div>
           <div class="userbox">
             <strong>${esc(u.displayName || u.username)}</strong>
             ${u.isAdmin ? 'Administrator' : (u.source === 'sso' ? 'SSO user' : 'User')}
             <div style="margin-top:8px"><button class="btn sm" id="logout">Sign out</button></div>
-            <div class="small" style="margin-top:10px" title="Pagemaster version and image build">v${esc(state.system.version)} · build ${esc(state.system.build)}</div>
+            <div class="small" style="margin-top:10px" title="Poskill Hive version and image build">v${esc(state.system.version)} · build ${esc(state.system.build)}</div>
           </div>
         </aside>
         <main class="main" id="page"></main>
@@ -168,12 +189,12 @@
     $$('.nav a').forEach((a) => a.classList.toggle('active', a.dataset.page === page));
     const el = $('#page');
     el.innerHTML = '';
-    ({ sites: pageSites, files: pageFiles, terminal: pageTerminal, tunnels: pageTunnels, credentials: pageCredentials, users: pageUsers, settings: pageSettings, account: pageAccount })[page](el);
+    ({ sites: pageSites, files: pageFiles, terminal: pageTerminal, tunnels: pageTunnels, cluster: pageCluster, credentials: pageCredentials, users: pageUsers, settings: pageSettings, account: pageAccount })[page](el);
   }
 
   function passwordPrompt() {
     modal(`<h2>Change the default password</h2>
-      <div class="alert warn">You are using the default credentials. Change the password now to secure Pagemaster.</div>
+      <div class="alert warn">You are using the default credentials. Change the password now to secure Hive.</div>
       <form id="pw">
         <label class="field"><span>Current password</span><input type="password" name="current" required autocomplete="current-password"></label>
         <label class="field"><span>New password</span><input type="password" name="password" required minlength="8" autocomplete="new-password"><small>At least 8 characters.</small></label>
@@ -181,7 +202,7 @@
         <div class="modal-foot"><button type="button" class="btn" data-close id="later">Later</button><button class="btn primary">Change password</button></div>
       </form>`, {
       onMount: (m, close) => {
-        $('#later', m).addEventListener('click', () => sessionStorage.setItem('pm-skip-pw', '1'));
+        $('#later', m).addEventListener('click', () => sessionStorage.setItem('hive-skip-pw', '1'));
         $('#pw', m).onsubmit = async (e) => {
           e.preventDefault();
           const f = formData(e.target);
@@ -260,7 +281,10 @@
           ${urls.length > 1 ? `<div><span class="k">Also at</span>${urls.slice(1).map((u) => `<a class="tag" href="${esc(u.url)}" target="_blank" rel="noopener" title="${esc(u.label)}">${esc(short(u.url))}</a>`).join('')}</div>` : ''}
           <div><span class="k">Repo</span><span class="mono">${esc(s.repoUrl)}</span>${s.branch ? ` <span class="tag">${esc(s.branch)}</span>` : ''}</div>
           <div><span class="k">Commit</span>${esc(s.lastCommit || '—')} <span class="muted small">· ${fmtTime(s.lastDeploy)}</span></div>
-          ${s.lastError ? `<div class="err small">${esc(s.lastError)}</div>` : ''}
+          ${multiNode() ? `<div><span class="k">Nodes</span>${(s.instances || []).map((i) =>
+            `<span class="tag node-tag" title="${esc(i.lastCommit || '')}"><span class="dot ${esc(i.status)}"></span>${esc(i.node)} · ${esc(i.status)}</span>`).join('') || '<span class="muted">not placed yet</span>'}
+            <span class="muted small">${s.placement && s.placement.mode === 'pinned' ? 'pinned' : `auto · ${(s.placement && s.placement.replicas) || 1} cop${((s.placement && s.placement.replicas) || 1) > 1 ? 'ies' : 'y'}`}</span></div>` : ''}
+          ${s.lastError ? `<div class="err small" style="white-space:pre-line">${esc(s.lastError)}</div>` : ''}
         </div>
         <div class="row site-actions">
           <button class="btn sm" data-act="preview">👁 Preview</button>
@@ -356,7 +380,13 @@
       if (act === 'log') showLog(s);
       if (act === 'preview') { showPreview(s); return; }
       if (act === 'publish') { publishSite(s); return; }
-      if (act === 'files') { state.filesPath = '/' + s.slug; go('files'); return; }
+      if (act === 'files') {
+        state.filesPath = '/' + s.slug;
+        const here = (s.assigned || []).find((n) => n === state.system.cluster.nodeId);
+        state.filesNode = here || (s.assigned || [])[0] || '';
+        go('files');
+        return;
+      }
       if (act === 'webhook') showWebhook(s);
       if (act === 'delete') {
         if (!(await confirmBox(`Delete "${s.name}" and its cloned files? This cannot be undone.`))) return;
@@ -368,20 +398,24 @@
   }
 
   function showLog(s) {
+    const inst = s.instances || [];
     const m = modal(`<div class="row"><h2 class="grow" style="margin:0">Logs — ${esc(s.name)}</h2>
+      ${inst.length > 1 ? `<select id="log-node" style="width:auto">${inst.map((i) => `<option value="${esc(i.nodeId)}">⬡ ${esc(i.node)} (${esc(i.status)})</option>`).join('')}</select>` : ''}
       <label class="check small"><input type="checkbox" id="follow" checked> Follow</label>
       <button class="btn sm" data-close>Close</button></div>
       <pre class="logbox mono" id="logbox" style="margin-top:12px">Loading…</pre>`, { wide: true });
     const load = async () => {
       if (!document.body.contains(m.el)) return clearInterval(t);
       try {
-        const txt = await api('GET', `/api/sites/${s.id}/log`);
+        const sel = $('#log-node', m.el);
+        const txt = await api('GET', `/api/sites/${s.id}/log` + (sel ? '?node=' + encodeURIComponent(sel.value) : ''));
         const box = $('#logbox', m.el);
         box.textContent = txt || '(no log output yet)';
         if ($('#follow', m.el).checked) box.scrollTop = box.scrollHeight;
       } catch (_) {}
     };
     const t = setInterval(load, 2000);
+    if ($('#log-node', m.el)) $('#log-node', m.el).onchange = () => { $('#logbox', m.el).textContent = 'Loading…'; load(); };
     load();
   }
 
@@ -445,6 +479,7 @@
         <label class="field"><span>Environment variables</span><textarea name="env" rows="3" placeholder="KEY=value (one per line)">${esc(s.env)}</textarea>
           <small>Available to install/build/start commands.</small></label>
         <label class="check"><input type="checkbox" name="spa" ${s.spa ? 'checked' : ''}> <span>Single-page app — serve <code>index.html</code> for unknown paths (React/Vue router etc.)</span></label>
+        ${multiNode() ? placementFields(s) : ''}
         <details class="adv" ${(s.domains || []).length || s.port ? 'open' : ''}><summary>Advanced: custom domains &amp; dedicated port</summary>
           <label class="field"><span>Custom domains</span><input type="text" name="domains" value="${esc((s.domains || []).join(', '))}" placeholder="www.example.com, example.com">
             <small>Hostnames you point at this server yourself (DNS / reverse proxy). For Cloudflare, use the <b>Tunnels</b> page instead. Each domain can only belong to one site.${sys.sitesBaseDomain ? ` Also served at <b>${esc(s.slug || 'slug')}.${esc(sys.sitesBaseDomain)}</b>.` : ''}</small></label>
@@ -458,12 +493,22 @@
         const toggle = () => { $('#start-field', m).style.display = $('#mode', m).value === 'node' ? '' : 'none'; };
         $('#mode', m).onchange = toggle;
         toggle();
+        const pm = $('#pl-mode', m);
+        if (pm) {
+          const sync = () => { $('#pl-auto', m).style.display = pm.value === 'auto' ? '' : 'none'; $('#pl-pinned', m).style.display = pm.value === 'pinned' ? '' : 'none'; };
+          pm.onchange = sync;
+          sync();
+        }
         $('#site-form', m).onsubmit = async (e) => {
           e.preventDefault();
           const btn = $('button.primary', m);
           btn.disabled = true;
           try {
             const body = formData(e.target);
+            if (body.placementMode) {
+              body.placement = { mode: body.placementMode, replicas: body.replicas, nodes: body.placementNodes || [] };
+              delete body.placementMode; delete body.replicas; delete body.placementNodes;
+            }
             if (editing) await api('PUT', `/api/sites/${s.id}`, body);
             else await api('POST', '/api/sites', body);
             state.system = await api('GET', '/api/system');
@@ -478,13 +523,30 @@
     });
   }
 
+  function placementFields(s) {
+    const pl = s.placement || { mode: 'auto', replicas: 1, nodes: [] };
+    return `<div class="card inset"><h3 style="margin-top:0">Where it runs</h3>
+      <div class="grid2">
+        <label class="field"><span>Placement</span><select name="placementMode" id="pl-mode">
+          <option value="auto" ${pl.mode !== 'pinned' ? 'selected' : ''}>Automatic: Hive picks the least busy nodes</option>
+          <option value="pinned" ${pl.mode === 'pinned' ? 'selected' : ''}>Pinned: only on the nodes I choose</option>
+        </select></label>
+        <label class="field" id="pl-auto"><span>Copies</span><input type="number" name="replicas" min="1" max="${nodes().length}" value="${esc(pl.replicas || 1)}" style="max-width:120px">
+          <small>Run on this many nodes at once. Requests are spread across them, and if a node goes offline its copy moves to another node.</small></label>
+      </div>
+      <div id="pl-pinned" class="field"><span>Nodes</span>
+        ${nodes().map((n) => `<label class="check"><input type="checkbox" name="pn_${esc(n.id)}" data-group="placementNodes" value="${esc(n.id)}" ${(pl.nodes || []).includes(n.id) ? 'checked' : ''}> <span>⬡ ${esc(n.name)}${n.self ? ' <span class="muted small">(this node)</span>' : ''}${n.online ? '' : ' <span class="badge error">offline</span>'}</span></label>`).join('')}
+        <small>Pinned sites never move. Use this for apps that keep data on disk (uploads, SQLite…).</small></div>
+    </div>`;
+  }
+
   // ------------------------------------------------------------------ files
   async function pageFiles(el) {
     const w = can('files.write');
     el.innerHTML = `
       <div class="page-head">
-        <div><h1>Files</h1><p>Browse the cloned site folders.</p></div>
-        ${w ? `<div class="row">
+        <div><h1>Files</h1><p>Browse the cloned site folders${multiNode() ? ' on each cluster node' : ''}.</p></div>
+        ${w ? `<div class="row">${nodePicker('files-node', state.filesNode || state.system.cluster.nodeId)}
           <button class="btn" id="new-folder">New folder</button>
           <button class="btn" id="new-file">New file</button>
           <label class="btn primary">Upload<input type="file" id="upload" multiple hidden></label>
@@ -498,7 +560,7 @@
       $('#new-folder').onclick = async () => {
         const name = prompt('Folder name');
         if (!name) return;
-        try { await api('POST', '/api/files/mkdir', { path: joinPath(state.filesPath, name) }); loadFiles(); } catch (e) { toast(e.message, 'error'); }
+        try { await api('POST', '/api/files/mkdir?' + nodeQ(state.filesNode).slice(1), { path: joinPath(state.filesPath, name) }); loadFiles(); } catch (e) { toast(e.message, 'error'); }
       };
       $('#new-file').onclick = () => editFile(null);
       $('#upload').onchange = (e) => uploadFiles(e.target.files);
@@ -506,6 +568,12 @@
       card.addEventListener('dragover', (e) => { e.preventDefault(); card.classList.add('drag'); });
       card.addEventListener('dragleave', () => card.classList.remove('drag'));
       card.addEventListener('drop', (e) => { e.preventDefault(); card.classList.remove('drag'); uploadFiles(e.dataTransfer.files); });
+    } else if (multiNode()) {
+      el.querySelector('.page-head').insertAdjacentHTML('beforeend', nodePicker('files-node', state.filesNode || state.system.cluster.nodeId));
+    }
+    if ($('#files-node')) {
+      state.filesNode = $('#files-node').value;
+      $('#files-node').onchange = (e) => { state.filesNode = e.target.value; loadFiles(); };
     }
     loadFiles();
   }
@@ -517,7 +585,7 @@
     const fd = new FormData();
     for (const f of list) fd.append('files', f);
     try {
-      const r = await api('POST', '/api/files/upload?path=' + encodeURIComponent(state.filesPath), fd);
+      const r = await api('POST', '/api/files/upload?path=' + encodeURIComponent(state.filesPath) + nodeQ(state.filesNode), fd);
       toast(`Uploaded ${r.count} file(s)`, 'ok');
       loadFiles();
     } catch (e) { toast(e.message, 'error'); }
@@ -525,8 +593,9 @@
 
   async function loadFiles() {
     let data;
-    try { data = await api('GET', '/api/files/list?path=' + encodeURIComponent(state.filesPath)); }
-    catch (e) { toast(e.message, 'error'); state.filesPath = '/'; data = await api('GET', '/api/files/list?path=/'); }
+    const nq = nodeQ(state.filesNode);
+    try { data = await api('GET', '/api/files/list?path=' + encodeURIComponent(state.filesPath) + nq); }
+    catch (e) { toast(e.message, 'error'); state.filesPath = '/'; data = await api('GET', '/api/files/list?path=/' + nq); }
     state.filesPath = data.path;
     const parts = data.path.split('/').filter(Boolean);
     $('#crumbs').innerHTML = `<a href="#" data-p="/">sites</a>` + parts.map((p, i) =>
@@ -557,16 +626,16 @@
       };
       $$('[data-a]', tr).forEach((b) => b.onclick = async () => {
         try {
-          if (b.dataset.a === 'dl') location.href = '/api/files/download?path=' + encodeURIComponent(p);
+          if (b.dataset.a === 'dl') location.href = '/api/files/download?path=' + encodeURIComponent(p) + nq;
           if (b.dataset.a === 'mv') {
             const nn = prompt('New name', name);
             if (!nn || nn === name) return;
-            await api('POST', '/api/files/rename', { from: p, to: joinPath(state.filesPath, nn) });
+            await api('POST', '/api/files/rename?' + nq.slice(1), { from: p, to: joinPath(state.filesPath, nn) });
             loadFiles();
           }
           if (b.dataset.a === 'rm') {
             if (!(await confirmBox(`Delete ${p}?`))) return;
-            await api('DELETE', '/api/files/delete?path=' + encodeURIComponent(p));
+            await api('DELETE', '/api/files/delete?path=' + encodeURIComponent(p) + nq);
             loadFiles();
           }
         } catch (e) { toast(e.message, 'error'); }
@@ -577,9 +646,9 @@
   async function editFile(p) {
     let content = '';
     if (p) {
-      try { content = (await api('GET', '/api/files/read?path=' + encodeURIComponent(p))).content; }
+      try { content = (await api('GET', '/api/files/read?path=' + encodeURIComponent(p) + nodeQ(state.filesNode))).content; }
       catch (e) {
-        if (confirm(e.message + '\n\nDownload it?')) location.href = '/api/files/download?path=' + encodeURIComponent(p);
+        if (confirm(e.message + '\n\nDownload it?')) location.href = '/api/files/download?path=' + encodeURIComponent(p) + nodeQ(state.filesNode);
         return;
       }
     }
@@ -600,7 +669,7 @@
           const target = p || ($('#fname', m).value.trim() && joinPath(state.filesPath, $('#fname', m).value.trim()));
           if (!target) return toast('Enter a file name', 'error');
           try {
-            await api('PUT', '/api/files/write', { path: target, content: ta.value });
+            await api('PUT', '/api/files/write?' + nodeQ(state.filesNode).slice(1), { path: target, content: ta.value });
             toast('Saved', 'ok');
             if (!p) { close(); loadFiles(); }
           } catch (e) { toast(e.message, 'error'); }
@@ -612,8 +681,8 @@
   // ------------------------------------------------------------------ terminal
   function pageTerminal(el) {
     el.innerHTML = `
-      <div class="page-head"><div><h1>Terminal</h1><p>Shell inside the Pagemaster container (starts in <code>/data/sites</code>).</p></div>
-        <button class="btn" id="reconnect">Reconnect</button></div>
+      <div class="page-head"><div><h1>Terminal</h1><p>Shell inside the Hive container${multiNode() ? ' of the selected node' : ''} (starts in <code>/data/sites</code>).</p></div>
+        <div class="row">${nodePicker('term-node', state.termNode || state.system.cluster.nodeId)}<button class="btn" id="reconnect">Reconnect</button></div></div>
       <div class="term-wrap"><div id="term"></div></div>`;
     const connect = () => {
       if (state.term) state.term.dispose();
@@ -622,7 +691,7 @@
       term.loadAddon(fit);
       term.open($('#term'));
       fit.fit();
-      const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/terminal`);
+      const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/terminal` + ($('#term-node') ? '?node=' + encodeURIComponent($('#term-node').value) : ''));
       const sendSize = () => { if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows })); };
       ws.onopen = () => { sendSize(); term.focus(); };
       ws.onmessage = (e) => term.write(e.data);
@@ -635,7 +704,211 @@
       state.term = term;
     };
     $('#reconnect').onclick = connect;
+    if ($('#term-node')) $('#term-node').onchange = (e) => { state.termNode = e.target.value; connect(); };
     connect();
+  }
+
+  // ------------------------------------------------------------------ cluster
+  async function refreshShell(page) {
+    state.system = await api('GET', '/api/system');
+    renderShell();
+    go(page);
+  }
+
+  function ago(ts) {
+    if (!ts) return 'never';
+    const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+    if (s < 60) return s + 's ago';
+    if (s < 3600) return Math.round(s / 60) + 'm ago';
+    return Math.round(s / 3600) + 'h ago';
+  }
+
+  function suggestUrl(c) {
+    return c.advertiseUrl || `${location.protocol}//${location.hostname}:${c.adminPort}`;
+  }
+
+  async function pageCluster(el) {
+    let c;
+    try { c = await api('GET', '/api/cluster'); } catch (e) { el.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
+    if (state.page !== 'cluster') return;
+    const head = `<div class="page-head"><div><h1>Cluster</h1><p>Run your sites on several machines. Each machine runs Hive; one is the <b>primary</b> (this admin UI, users, settings) and the others are <b>workers</b>. Every node answers for every site and forwards requests to a node that runs it.</p></div></div>`;
+    if (c.role === 'standalone') return clusterStandalone(el, c, head);
+    if (c.role === 'worker') return clusterWorker(el, c, head);
+    return clusterPrimary(el, c, head);
+  }
+
+  function clusterStandalone(el, c, head) {
+    const url = suggestUrl(c);
+    el.innerHTML = `${head}
+      ${c.leftReason ? `<div class="alert warn">${esc(c.leftReason)}</div>` : ''}
+      <div class="grid2 cluster-start">
+        <div class="card">
+          <h2>Start a cluster</h2>
+          <p class="muted">Make <b>this</b> node the primary. Your sites, users and settings stay here; other nodes join it with a token.</p>
+          <form id="cl-init">
+            <label class="field"><span>Node name</span><input type="text" name="name" value="${esc(c.nodeName)}" maxlength="60" required></label>
+            <label class="field"><span>Address other nodes use to reach this node</span><input type="text" name="advertiseUrl" value="${esc(url)}" required>
+              <small>This node's IP or hostname and its admin port (${c.adminPort}), as seen from the other machines. Not a Cloudflare/public address.</small></label>
+            <button class="btn primary">Make this node the primary</button>
+          </form>
+        </div>
+        <div class="card">
+          <h2>Join a cluster</h2>
+          <p class="muted">Make this node a worker. It gets its sites from the primary.</p>
+          ${c.canJoin ? '' : '<div class="alert warn small">This node has its own sites. Delete them first, or make this node the primary instead.</div>'}
+          <form id="cl-join">
+            <label class="field"><span>Join token</span><textarea name="token" rows="3" class="mono" placeholder="HIVE1.… (Cluster page of the primary)" required></textarea></label>
+            <label class="field"><span>Node name</span><input type="text" name="name" value="${esc(c.nodeName)}" maxlength="60" required></label>
+            <label class="field"><span>Address the primary uses to reach this node</span><input type="text" name="advertiseUrl" value="${esc(url)}" required>
+              <small>This node's IP or hostname and admin port (${c.adminPort}). The primary checks it can reach it.</small></label>
+            <button class="btn primary" ${c.canJoin ? '' : 'disabled'}>Join cluster</button>
+          </form>
+        </div>
+      </div>
+      <div class="card muted small">You can also set this up without the UI, from environment variables: <code>HIVE_ROLE=primary</code> on the first node, and <code>HIVE_JOIN_TOKEN</code> + <code>HIVE_ADVERTISE_URL</code> on the others. See the README.</div>`;
+    $('#cl-init').onsubmit = async (e) => {
+      e.preventDefault();
+      try { await api('POST', '/api/cluster/init', formData(e.target)); toast('This node is now the cluster primary', 'ok'); refreshShell('cluster'); }
+      catch (ex) { toast(ex.message, 'error'); }
+    };
+    $('#cl-join').onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = $('button', e.target);
+      btn.disabled = true;
+      btn.textContent = 'Joining…';
+      try { await api('POST', '/api/cluster/join', formData(e.target)); toast('Joined the cluster', 'ok'); refreshShell('cluster'); }
+      catch (ex) { toast(ex.message, 'error'); btn.disabled = false; btn.textContent = 'Join cluster'; }
+    };
+  }
+
+  function nodeSettingsForm(c) {
+    return `<form id="cl-settings">
+      <div class="grid2">
+        <label class="field"><span>This node's name</span><input type="text" name="name" value="${esc(c.nodeName)}" maxlength="60" required></label>
+        <label class="field"><span>This node's address (for other nodes)</span><input type="text" name="advertiseUrl" value="${esc(c.advertiseUrl)}" required></label>
+      </div>
+      ${c.role === 'primary' ? `<label class="check"><input type="checkbox" name="tunnelReplicas" ${c.tunnelReplicas ? 'checked' : ''}> <span>Run Cloudflare tunnels on every node, so sites stay online when the primary is down</span></label>` : ''}
+      <button class="btn">Save</button>
+    </form>`;
+  }
+
+  function bindNodeSettings(page) {
+    $('#cl-settings').onsubmit = async (e) => {
+      e.preventDefault();
+      try { await api('PUT', '/api/cluster/settings', formData(e.target)); toast('Saved', 'ok'); refreshShell(page); }
+      catch (ex) { toast(ex.message, 'error'); }
+    };
+  }
+
+  function nodeRows(list) {
+    const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
+    return list.map((n) => {
+      const st = n.stats || {};
+      const mem = st.memTotal ? `${pct(st.memTotal - st.memFree, st.memTotal)}% of ${fmtSize(st.memTotal)}` : '—';
+      const disk = st.disk ? `${fmtSize(st.disk.free)} free` : '—';
+      return `<tr data-id="${esc(n.id)}">
+        <td><b>⬡ ${esc(n.name)}</b> ${n.self ? '<span class="tag">primary</span>' : ''}${n.drain ? ' <span class="tag">draining</span>' : ''}
+          <div class="muted small mono">${esc(n.url)}</div></td>
+        <td><span class="badge ${n.online ? 'live' : 'error'}">${n.online ? 'online' : 'offline'}</span>
+          <div class="muted small">${n.self ? '' : 'seen ' + ago(n.lastSeen)}</div></td>
+        <td class="hide-sm">${n.sites.length}</td>
+        <td class="hide-sm small">load ${st.load !== undefined ? st.load.toFixed(2) : '—'}${st.cpus ? ` / ${st.cpus} CPU` : ''}<div class="muted">mem ${esc(mem)} · disk ${esc(disk)}</div></td>
+        <td class="hide-sm small muted">${esc(n.version ? 'v' + n.version : '')}${n.build ? ' · ' + esc(n.build) : ''}</td>
+        <td style="text-align:right;white-space:nowrap">
+          <button class="btn sm" data-a="drain">${n.drain ? 'Undrain' : 'Drain'}</button>
+          ${n.self ? '' : '<button class="btn sm danger" data-a="rm">Remove</button>'}
+        </td></tr>`;
+    }).join('');
+  }
+
+  function clusterPrimary(el, c, head) {
+    el.innerHTML = `${head}
+      <div class="card">
+        <div class="row"><h2 class="grow" style="margin:0">Nodes</h2><span class="muted small">Sites on a node that is offline for ${c.failoverSeconds}s move to other nodes (unless pinned).</span></div>
+        <table style="margin-top:10px"><thead><tr><th>Node</th><th>Status</th><th class="hide-sm">Sites</th><th class="hide-sm">Resources</th><th class="hide-sm">Version</th><th></th></tr></thead>
+          <tbody id="node-rows">${nodeRows(c.nodes)}</tbody></table>
+      </div>
+      <div class="card">
+        <h2>Add a node</h2>
+        <ol class="steps">
+          <li>Run Hive on the new machine (same image, its own <code>/data</code> volume). Publish ports ${c.adminPort} and ${c.hostingPort}.</li>
+          <li>Open its admin UI → <b>Cluster</b> → <b>Join a cluster</b>, and paste this token. Or start the container with <code>HIVE_JOIN_TOKEN</code> set to it and <code>HIVE_ADVERTISE_URL</code> set to the node's own address.</li>
+        </ol>
+        <label class="field"><span>Join token <span class="muted small">(secret: anyone with it can join a node to this cluster)</span></span>
+          <div class="row"><input type="password" readonly value="${esc(c.joinToken)}" id="cl-token" class="grow mono" style="width:auto">
+          <button class="btn" id="cl-show">Show</button><button class="btn" id="cl-copy">Copy</button></div></label>
+      </div>
+      <div class="card"><h2>This node</h2>${nodeSettingsForm(c)}</div>
+      <div class="card"><h2>Dissolve cluster</h2>
+        <p class="muted">Turns this node back into a standalone server. Remove the other nodes first; their sites move back here.</p>
+        <button class="btn danger" id="cl-leave" ${c.nodes.length > 1 ? 'disabled' : ''}>Dissolve cluster</button></div>`;
+    $('#cl-show').onclick = () => { const i = $('#cl-token'); i.type = i.type === 'password' ? 'text' : 'password'; };
+    $('#cl-copy').onclick = () => navigator.clipboard.writeText(c.joinToken).then(() => toast('Copied', 'ok'));
+    bindNodeSettings('cluster');
+    $('#cl-leave').onclick = async () => {
+      if (!(await confirmBox('Turn this node back into a standalone server?', 'Dissolve'))) return;
+      try { await api('POST', '/api/cluster/leave'); toast('Cluster dissolved', 'ok'); refreshShell('cluster'); } catch (ex) { toast(ex.message, 'error'); }
+    };
+    const bind = (list) => {
+      $$('#node-rows tr[data-id]').forEach((tr) => {
+        const n = list.find((x) => x.id === tr.dataset.id);
+        $$('[data-a]', tr).forEach((b) => b.onclick = async () => {
+          try {
+            if (b.dataset.a === 'drain') {
+              await api('PUT', `/api/cluster/nodes/${n.id}`, { drain: !n.drain });
+              toast(n.drain ? `${n.name} takes sites again` : `Moving automatic sites off ${n.name}`, 'ok');
+            }
+            if (b.dataset.a === 'rm') {
+              if (!(await confirmBox(`Remove node "${n.name}" from the cluster? Its sites move to other nodes and the node stops serving them.`, 'Remove'))) return;
+              await api('DELETE', `/api/cluster/nodes/${n.id}`);
+              toast('Node removed', 'ok');
+              return refreshShell('cluster');
+            }
+            reload();
+          } catch (ex) { toast(ex.message, 'error'); }
+        });
+      });
+    };
+    const reload = async () => {
+      if (state.page !== 'cluster' || !$('#node-rows')) return;
+      try {
+        const x = await api('GET', '/api/cluster');
+        $('#node-rows').innerHTML = nodeRows(x.nodes);
+        bind(x.nodes);
+        $('#cl-leave').disabled = x.nodes.length > 1;
+        state.system.cluster.nodes = x.nodes.map((n) => ({ id: n.id, name: n.name, online: n.online, self: n.self }));
+      } catch (_) {}
+    };
+    bind(c.nodes);
+    state.timer = setInterval(reload, 5000);
+  }
+
+  function clusterWorker(el, c, head) {
+    el.innerHTML = `${head}
+      <div class="card">
+        <h2>Worker node</h2>
+        <p>This node belongs to the cluster managed at <a href="${esc(c.primaryUrl)}" target="_blank" rel="noopener">${esc(c.primaryUrl)}</a>. Add, edit and move sites there.</p>
+        <p>Last contact with the primary: <b>${esc(ago(c.lastContact))}</b>
+          ${c.lastError ? `<div class="alert error small">${esc(c.lastError)}<br>Sites already on this node keep running.</div>` : ''}</p>
+      </div>
+      <div class="card"><h2>Sites on this node</h2>
+        ${c.instances.length ? `<table><thead><tr><th>Site</th><th>Status</th><th class="hide-sm">Commit</th></tr></thead><tbody>
+          ${c.instances.map((i) => `<tr><td>${esc(i.name)} <span class="muted small">/${esc(i.slug)}/</span></td><td><span class="badge ${esc(i.status)}">${esc(i.status)}</span>${i.lastError ? `<div class="err small">${esc(i.lastError)}</div>` : ''}</td><td class="hide-sm small">${esc(i.lastCommit || '—')}</td></tr>`).join('')}
+        </tbody></table>` : '<div class="empty">No sites are placed on this node yet.</div>'}</div>
+      <div class="card"><h2>This node</h2>${nodeSettingsForm(c)}</div>
+      <div class="card"><h2>Leave cluster</h2>
+        <p class="muted">Stops and removes this node's copies of the cluster's sites. The primary moves them to other nodes.</p>
+        <button class="btn danger" id="cl-leave">Leave cluster</button></div>`;
+    bindNodeSettings('cluster');
+    $('#cl-leave').onclick = async () => {
+      if (!(await confirmBox('Leave the cluster? This node stops serving the cluster\'s sites.', 'Leave'))) return;
+      try { await api('POST', '/api/cluster/leave'); toast('Left the cluster', 'ok'); refreshShell('cluster'); } catch (ex) { toast(ex.message, 'error'); }
+    };
+    clearInterval(state.timer);
+    state.timer = setInterval(() => {
+      const typing = document.activeElement && document.activeElement.matches('input, textarea, select');
+      if (state.page === 'cluster' && !$('.modal-bg') && !typing) pageCluster(el);
+    }, 5000);
   }
 
   // ------------------------------------------------------------------ credentials
@@ -759,7 +1032,7 @@
     const box = $('#tunnel-list');
     if (!box) return;
     if (!list.length) {
-      box.innerHTML = `<div class="card empty">No tunnels yet.<br><br>Click <b>+ Connect Cloudflare</b> and paste a Cloudflare API token. Pagemaster creates the tunnel and DNS records for you.</div>`;
+      box.innerHTML = `<div class="card empty">No tunnels yet.<br><br>Click <b>+ Connect Cloudflare</b> and paste a Cloudflare API token. Hive creates the tunnel and DNS records for you.</div>`;
       return;
     }
     const badge = { connected: 'live', starting: 'deploying', error: 'error', stopped: 'stopped' };
@@ -773,12 +1046,14 @@
           ${state.user.isAdmin && t.userId !== state.user.id ? `<span class="tag">owner: ${esc(t.owner)}</span>` : ''}
         </div>
         ${t.lastError ? `<div class="err small" style="margin-top:6px">${esc(t.lastError)}</div>` : ''}
+        ${(t.connectors || []).length > 1 ? `<div class="small" style="margin-top:6px"><span class="muted">Connectors:</span> ${t.connectors.map((c) =>
+          `<span class="tag node-tag"><span class="dot ${c.status === 'connected' ? 'live' : c.status === 'offline' ? 'offline' : 'error'}"></span>${esc(c.node)} · ${esc(c.status)}</span>`).join('')}</div>` : ''}
         <table style="margin-top:10px">
           <thead><tr><th>Public address</th><th>Site</th><th></th></tr></thead>
           <tbody>
           ${t.routes.length ? t.routes.map((r) => `<tr data-rid="${esc(r.id)}">
               <td><a href="https://${esc(r.hostname)}/" target="_blank" rel="noopener">https://${esc(r.hostname)}</a>
-                ${r.dnsManual ? ' <button class="btn sm" data-a="dns" title="Pagemaster could not create the DNS record">⚠ DNS record needed</button>' : ''}</td>
+                ${r.dnsManual ? ' <button class="btn sm" data-a="dns" title="Hive could not create the DNS record">⚠ DNS record needed</button>' : ''}</td>
               <td>${esc(r.siteName)}</td>
               <td style="text-align:right"><button class="btn sm danger" data-a="unroute">Remove</button></td></tr>`).join('')
             : '<tr><td colspan="3" class="muted">No public hostnames yet.</td></tr>'}
@@ -802,7 +1077,7 @@
           if (a === 'token') return updateTokenForm(t);
           if (a === 'dns') {
             const r = t.routes.find((x) => x.id === b.closest('tr').dataset.rid);
-            return manualDnsModal(`Pagemaster could not create the DNS record for ${r.hostname} because the API token lacks DNS permission.`,
+            return manualDnsModal(`Hive could not create the DNS record for ${r.hostname} because the API token lacks DNS permission.`,
               { type: 'CNAME', name: r.hostname, target: r.dnsTarget, proxied: true });
           }
           if (a === 'start') await api('POST', `/api/tunnels/${t.id}/start`);
@@ -814,7 +1089,7 @@
             await api('DELETE', `/api/tunnels/${t.id}/routes/${rid}`);
           }
           if (a === 'delete') {
-            if (!(await confirmBox(`Delete tunnel "${t.name}"?${t.mode === 'api' ? ' The tunnel and the DNS records Pagemaster created will be removed from Cloudflare.' : ''}`))) return;
+            if (!(await confirmBox(`Delete tunnel "${t.name}"?${t.mode === 'api' ? ' The tunnel and the DNS records Hive created will be removed from Cloudflare.' : ''}`))) return;
             const r = await api('DELETE', `/api/tunnels/${t.id}`);
             if (r.warnings && r.warnings.length) toast('Deleted, with warnings:\n' + r.warnings.join('\n'), 'error');
           }
@@ -828,7 +1103,7 @@
     modal(`<h2>Connect Cloudflare</h2>
       <form id="tun-form">
         <label class="field"><span>How do you want to connect?</span><select name="mode" id="tun-mode">
-          <option value="api">API token: Pagemaster creates the tunnel and DNS for you (recommended)</option>
+          <option value="api">API token: Hive creates the tunnel and DNS for you (recommended)</option>
           <option value="token">Tunnel token: I already made a tunnel in the Zero Trust dashboard</option>
         </select></label>
         <label class="field"><span>Name</span><input type="text" name="name" required placeholder="e.g. My domains" maxlength="60"></label>
@@ -957,7 +1232,7 @@
         <tr><th>Target</th><td class="mono">${esc(rec.target)} <button class="btn sm" id="cp-target">Copy</button></td></tr>
         <tr><th>Proxy status</th><td>Proxied (orange cloud)</td></tr>
       </tbody></table>
-      <p>…or give the API token <b>Zone · DNS · Edit</b> and use <b>Update API token</b> on the Tunnels page. Pagemaster will then create the record itself.</p>
+      <p>…or give the API token <b>Zone · DNS · Edit</b> and use <b>Update API token</b> on the Tunnels page. Hive will then create the record itself.</p>
       <div class="modal-foot"><button class="btn primary" data-close>OK</button></div>`, {
       onMount: (m) => { $('#cp-target', m).onclick = () => navigator.clipboard.writeText(rec.target).then(() => toast('Copied', 'ok')); },
     });
@@ -1107,7 +1382,7 @@
       <form id="settings-form">
       <div class="card">
         <h2>General</h2>
-        <label class="field"><span>Public URL of this admin panel</span><input type="text" name="publicUrl" value="${esc(s.publicUrl)}" placeholder="https://pagemaster.example.com">
+        <label class="field"><span>Public URL of this admin panel</span><input type="text" name="publicUrl" value="${esc(s.publicUrl)}" placeholder="https://hive.example.com">
           <small>Used for SSO redirects and webhook URLs. Leave blank to use the address in your browser.</small></label>
         <label class="field"><span>Sites URL</span><input type="text" name="sitesUrl" value="${esc(s.sitesUrl)}" placeholder="e.g. http://192.168.1.50 or https://sites.example.com">
           <small>The address people use to reach your sites. Each site is shown as <code>&lt;Sites URL&gt;/&lt;slug&gt;/</code>. Leave blank to use this server's address with port ${state.system.hostingPublicPort}. Sites published through a Cloudflare tunnel always use their tunnel hostname.</small></label>
@@ -1122,7 +1397,7 @@
           <label class="field"><span>Button label</span><input type="text" name="sso_label" value="${esc(s.sso.label)}"></label>
           <label class="field"><span>Scopes</span><input type="text" name="sso_scopes" value="${esc(s.sso.scopes)}"></label>
         </div>
-        <label class="field"><span>Issuer URL</span><input type="text" name="sso_issuer" value="${esc(s.sso.issuer)}" placeholder="https://auth.example.com/application/o/pagemaster/">
+        <label class="field"><span>Issuer URL</span><input type="text" name="sso_issuer" value="${esc(s.sso.issuer)}" placeholder="https://auth.example.com/application/o/hive/">
           <small>The URL that serves <code>/.well-known/openid-configuration</code>.</small></label>
         <div class="grid2">
           <label class="field"><span>Client ID</span><input type="text" name="sso_clientId" value="${esc(s.sso.clientId)}"></label>

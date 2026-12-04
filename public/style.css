@@ -172,3 +172,21 @@ details.adv[open] summary { margin-bottom: 10px; }
   .main { padding: 16px; }
   .hide-sm { display: none; }
 }
+
+/* ---- Poskill Hive: cluster */
+.brand-logo svg { display: block; }
+.brand-logo { background: linear-gradient(135deg, #f5b623, #e08a00); color: #2a1a00; }
+.node-chip { margin: -8px 10px 12px; padding: 3px 8px; border-radius: 6px; background: var(--panel-2); border: 1px solid var(--border); font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge.degraded { background: rgba(217,145,26,.15); color: var(--warn); border-color: transparent; }
+.badge.offline { background: rgba(229,72,77,.14); color: var(--danger); border-color: transparent; }
+.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; vertical-align: middle; background: var(--muted); }
+.dot.live { background: var(--ok); }
+.dot.error, .dot.offline { background: var(--danger); }
+.dot.deploying, .dot.pending, .dot.degraded { background: var(--warn); }
+.node-tag { white-space: nowrap; }
+.card.inset { background: var(--panel-2); box-shadow: none; padding: 12px 14px; margin: 6px 0 12px; }
+.steps { margin: 0 0 12px; padding-left: 20px; }
+.steps li { margin-bottom: 6px; }
+select.node-pick { width: auto; max-width: 240px; }
+.cluster-start { align-items: start; }
+.cluster-start .card { height: calc(100% - 16px); }

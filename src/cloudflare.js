@@ -1,11 +1,11 @@
 // Cloudflare Tunnels, owned per user.
 //
 // Two modes:
-//  - "api":   the user gives a Cloudflare API token. Pagemaster creates the tunnel,
+//  - "api":   the user gives a Cloudflare API token. Hive creates the tunnel,
 //             sets its public hostnames (ingress) and creates the DNS records itself.
 //  - "token": the user pastes a tunnel token from the Zero Trust dashboard and sets
 //             public hostnames there (service: http://localhost:<hosting port>).
-//             Pagemaster runs cloudflared and maps the hostnames to sites.
+//             Hive runs cloudflared and maps the hostnames to sites.
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
@@ -183,7 +183,7 @@ async function create(user, body) {
     const { accounts } = await inspectToken(apiToken);
     const acct = accounts.find((a) => a.id === accountId);
     if (!acct) throw httpError(400, 'That account is not accessible with this token');
-    const tunnelName = `pagemaster-${name.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}-${t.id.slice(0, 6)}`;
+    const tunnelName = `hive-${name.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}-${t.id.slice(0, 6)}`;
     const created = await cf(apiToken, 'POST', `/accounts/${accountId}/cfd_tunnel`, { name: tunnelName, config_src: 'cloudflare' }, 'tunnel');
     const cfTunnelId = created.result.id;
     let token;
@@ -207,7 +207,7 @@ async function remove(user, tunnelId) {
   return destroy(t);
 }
 
-// Deletes a tunnel and (API mode) the DNS records + tunnel Pagemaster created
+// Deletes a tunnel and (API mode) the DNS records + tunnel Hive created
 async function destroy(t) {
   const warnings = [];
   await stop(t.id);
@@ -281,7 +281,7 @@ function dnsTarget(t) { return `${t.cfTunnelId}.cfargotunnel.com`; }
 
 function manualDnsWarning(t, r, error) {
   return {
-    message: `${r.hostname} is published on the tunnel, but Pagemaster could not create its DNS record. ${error}`,
+    message: `${r.hostname} is published on the tunnel, but Hive could not create its DNS record. ${error}`,
     record: { type: 'CNAME', name: r.hostname, target: dnsTarget(t), proxied: true },
   };
 }
@@ -304,7 +304,7 @@ async function ensureDns(t, route) {
       return { ok: true, created: false };
     }
     const rec = await cf(token, 'POST', `/zones/${route.zoneId}/dns_records`, {
-      type: 'CNAME', name: route.hostname, content: target, proxied: true, ttl: 1, comment: 'Managed by Pagemaster',
+      type: 'CNAME', name: route.hostname, content: target, proxied: true, ttl: 1, comment: 'Managed by Poskill Hive',
     }, 'dns');
     route.dnsRecordId = rec.result.id;
     delete route.dnsManual;
@@ -484,4 +484,5 @@ async function shutdown() {
 module.exports = {
   inspectToken, listZones, list, get, create, remove, addRoute, removeRoute,
   removeSiteRoutes, removeUserTunnels, updateToken, setEnabled, readLog, startAll, shutdown, hostnameOwner,
+  start, stop,
 };

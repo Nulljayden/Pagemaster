@@ -1,0 +1,31 @@
+# Podman Quadlet unit (rootless or rootful).
+#   rootless: ~/.config/containers/systemd/poskill-hive.container
+#   rootful:  /etc/containers/systemd/poskill-hive.container
+# then: systemctl [--user] daemon-reload && systemctl [--user] start poskill-hive
+# Rootless: run `loginctl enable-linger $USER` so it keeps running after logout.
+[Unit]
+Description=Poskill Hive
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=ghcr.io/nulljayden/poskill-hive:latest
+ContainerName=hive
+PublishPort=38080:38080
+PublishPort=38081:38081
+Volume=hive-data:/data:Z
+Environment=TZ=Etc/UTC
+# Cluster (optional): see deploy/cluster/*.yml for the variables
+# Environment=HIVE_ROLE=worker
+# Environment=HIVE_JOIN_TOKEN=HIVE1.xxxxx
+# Environment=HIVE_ADVERTISE_URL=http://192.168.1.11:38080
+HealthCmd=node /app/src/healthcheck.js
+HealthInterval=30s
+AutoUpdate=registry
+
+[Service]
+Restart=always
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
